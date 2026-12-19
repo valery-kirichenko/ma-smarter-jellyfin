@@ -16,6 +16,8 @@ from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
 
+from .loudness import stereo_loudness
+
 EXTENSIONS = (".flac", ".m4a", ".mp3", ".wav", ".ogg", ".opus", ".aiff")
 
 
@@ -177,11 +179,12 @@ class StereoMaster:
     def _probe(self, file: Path, item_id: str, instance: str) -> StreamDetails:
         """Read the actual stereo file's header and duration. Do not copy Atmos gain."""
         with os.fdopen(self.open_file(str(file), os.O_RDONLY), "rb") as stream:
-            size = os.fstat(stream.fileno()).st_size
+            metadata = os.fstat(stream.fileno())
             sound = mutagen.File(stream)
             if sound is None or sound.info.channels != 2:
                 raise ValueError("Expected two audio channels")
             info = sound.info
+            loudness, album = stereo_loudness(sound.tags)
             rate = int(getattr(info, "sample_rate", 48000))
             duration = float(info.length)
             if rate <= 0 or duration <= 0 or not math.isfinite(duration):
@@ -202,7 +205,10 @@ class StereoMaster:
                 ),
                 stream_type=StreamType.LOCAL_FILE,
                 path=str(file),
-                size=size,
+                size=metadata.st_size,
+                data={"mtime_ns": metadata.st_mtime_ns},
+                loudness=loudness,
+                loudness_album=album,
                 duration=duration,
                 can_seek=True,
                 allow_seek=True,

@@ -54,7 +54,7 @@ For exceptions, create `stereo-map.json` in the substitute folder. Use relative 
 }
 ```
 
-Start playback from a fresh queue and check the app log for `Using stereo master for Jellyfin item`. The library can still show the original codec. Smarter Jellyfin uses the stereo file's sample rate, bit depth and duration at playback. Your player may resample the audio. Track favorites refer to the original Jellyfin item. Toggling a heart changes the connected account's favorites.
+Start playback from a fresh queue and check the app log for `Using stereo master for Jellyfin item`. The library can still show the original codec. Smarter Jellyfin uses the stereo file's sample rate, bit depth and duration at playback. Your player may resample the audio. Smarter Jellyfin reads ReplayGain and R128 track and album tags from stereo files when present and resets incompatible stored loudness when a track switches between the original and a stereo substitute, so Music Assistant can measure untagged audio. Track favorites refer to the original Jellyfin item. Toggling a heart changes the connected account's favorites.
 
 ## Updates
 

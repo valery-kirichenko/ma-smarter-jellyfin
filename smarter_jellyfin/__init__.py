@@ -10,6 +10,7 @@ import socket
 from asyncio import TaskGroup
 from collections import Counter
 from collections.abc import AsyncGenerator, Sequence
+from functools import cached_property
 from itertools import batched
 from typing import TYPE_CHECKING, cast
 from urllib.parse import urlsplit
@@ -73,6 +74,7 @@ from .const import (
     TRACK_FIELDS,
     USER_APP_NAME,
 )
+from .loudness import MasterLoudness
 from .parsers import (
     audio_format,
     parse_album,
@@ -172,6 +174,10 @@ class SmarterJellyfinProvider(MusicProvider):
     _verify_ssl: bool = True
     _supports_move: bool = False
     _playlist_permission_semaphore: asyncio.Semaphore
+
+    @cached_property
+    def _master_loudness(self) -> MasterLoudness:
+        return MasterLoudness(self.mass)
 
     async def set_favorite(
         self, prov_item_id: str, media_type: MediaType, favorite: bool | None
@@ -592,7 +598,7 @@ class SmarterJellyfinProvider(MusicProvider):
                 self._stereo.resolve, jellyfin_track, self.instance_id, self.logger
             )
             if replacement is not None:
-                return replacement
+                return await self._master_loudness.prepare(replacement)
         # a static stream is always the original file, which Jellyfin never transcodes
         url = set_api_key(
             f"{self._client.base_url}/Audio/{jellyfin_track[ITEM_KEY_ID]}/stream?static=true",
@@ -616,15 +622,7 @@ class SmarterJellyfinProvider(MusicProvider):
         )
         if loudness := parse_loudness(jellyfin_track):
             stream_details.loudness, stream_details.loudness_album = loudness
-            self.mass.create_task(
-                self.mass.streams.audio_analysis.set_track_loudness(
-                    item_id=stream_details.item_id,
-                    provider_instance_id_or_domain=self.instance_id,
-                    loudness=stream_details.loudness,
-                    loudness_album=stream_details.loudness_album,
-                )
-            )
-        return stream_details
+        return await self._master_loudness.prepare(stream_details)
 
     @use_cache(3600)  # Cache for 1 hour
     async def get_similar_tracks(self, prov_track_id: str, limit: int = 25) -> list[Track]:
