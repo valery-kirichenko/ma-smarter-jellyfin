@@ -27,12 +27,14 @@ from . import (
     CONF_LIBRARIES,
     CONF_URL,
     CONF_USER_ID,
+    LIBRARIES_ALL,
     authenticate_with_quick_connect,
     extract_music_libraries,
     initiate_quick_connect,
     libraries_entry,
     library_config_options,
     password_device_id,
+    valid_libraries,
 )
 from .const import USER_APP_NAME
 
@@ -209,24 +211,38 @@ async def _collect_libraries(
     if not music_libraries:
         return None
     if previous is not None:
-        prefilled = list(previous)
+        prefilled: list[str] | None = list(previous)
     else:
         existing_values = getattr(session.context, "values", None) or {}
         raw_existing = existing_values.get(CONF_LIBRARIES)
-        prefilled = (
+        cleaned_existing = (
             [item.strip() for item in raw_existing if isinstance(item, str) and item.strip()]
             if isinstance(raw_existing, list)
             else []
         )
-    options = library_config_options(music_libraries, prefilled)
-    submitted = await session.form(
-        [libraries_entry(options, value=prefilled)],
-        step_id="libraries",
-        last_step=True,
-    )
-    raw = submitted.get(CONF_LIBRARIES)
-    if not isinstance(raw, list):
-        return []
-    return list(
-        dict.fromkeys(item.strip() for item in raw if isinstance(item, str) and item.strip())
-    )
+        prefilled = cleaned_existing or None
+    options = library_config_options(music_libraries, prefilled or ())
+    errors: dict[str, str | SetupFlowError] | None = None
+    while True:
+        submitted = await session.form(
+            [libraries_entry(options, value=prefilled, validate=None)],
+            step_id="libraries",
+            errors=errors,
+            last_step=True,
+        )
+        raw = submitted.get(CONF_LIBRARIES)
+        selected = (
+            list(
+                dict.fromkeys(
+                    item.strip() for item in raw if isinstance(item, str) and item.strip()
+                )
+            )
+            if isinstance(raw, list)
+            else []
+        )
+        if valid_libraries(selected):
+            return selected
+        prefilled = selected or None
+        errors = {
+            CONF_LIBRARIES: ("libraries_all_conflict" if LIBRARIES_ALL in selected else "required")
+        }

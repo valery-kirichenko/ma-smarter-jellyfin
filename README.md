@@ -23,18 +23,18 @@ DEV SERVER runs development builds. A provider fetched from GitHub runs with Mus
 ## Configuration
 
 1. In Home Assistant, open **Settings → System → Storage**. If your stereo files are on a NAS, add an SMB or NFS share with usage **Media**. Use a read-only account where possible. A share named `stereo` appears at `/media/stereo`.
-2. In Music Assistant, open **Settings → Music → Add a music source → Smarter Jellyfin**. Sign in with your Jellyfin account and choose which Jellyfin music libraries to include (leave empty to include all music libraries). You can change the selected libraries anytime in **Settings → Music → Smarter Jellyfin → Music libraries**. Keep one active source for a given library to avoid competing playback choices from the built-in Jellyfin provider or Local Files.
-3. Open **Settings → Music → Smarter Jellyfin → Playback substitutions**. Set both folders, turn on **Use stereo substitutes**, and save.
+2. In Music Assistant, open **Settings → Music → Add a music source → Smarter Jellyfin**. Sign in with your Jellyfin account and choose **All music libraries** or one or more specific Jellyfin music libraries. You can change the selected libraries anytime in **Settings → Music → Smarter Jellyfin → Music libraries**. Keep one active source for a given library to avoid competing playback choices from the built-in Jellyfin provider or Local Files.
+3. Open **Settings → Music → Smarter Jellyfin → Playback substitutions**. Set your original and substitute folders (click **Add folder pair** to add more pairs), choose which codecs to substitute, turn on **Use stereo substitutes**, and save.
 
 | Setting | What to enter |
 | --- | --- |
-| Music libraries | Optional multi-select of Jellyfin music libraries to sync and search. Leave empty to include all music libraries accessible to the account. |
-| Original folder in Jellyfin | The full folder prefix shown in Jellyfin Media Info, such as `/music/atmos`. Leave off the artist, album and track. |
+| Music libraries | Required multi-select of Jellyfin music libraries to sync and search. Choose **All music libraries** or one or more specific libraries. |
+| Original folder in Jellyfin | The full folder prefix shown in Jellyfin Media Info, such as `/music/atmos`. Leave off the artist, album and track. Use **Add folder pair** to map additional folders. |
 | Substitute folder in Home Assistant | A dedicated directory below `/media` on your Home Assistant host. The default is `/media/stereo`. |
-| Only substitute Dolby Digital Plus (E-AC-3) | Enabled by default. Turn it off to match other codecs in the original folder. |
+| Codecs to substitute | Required multi-select of Jellyfin audio codecs eligible for substitution. Defaults to **Dolby Digital Plus (E-AC-3 / Atmos)**; choose **All codecs** or any combination of codecs (such as E-AC-3, TrueHD, AC-3, DTS, FLAC, ALAC, AAC, MP3, Opus, Vorbis, PCM/WAV, DSD). |
 | Play the original when no substitute is available | Enabled by default. Turn it off for a playback error when an eligible track has no valid match. |
 
-The provider checks the original directory and codec. It does not inspect Atmos object metadata. Tracks outside the rule play normally. Use a trusted Jellyfin server and an account with playback and download access. Only users who manage all music sources can configure this provider.
+The provider checks the configured folder pairs (most specific matching original folder first) and selected codecs. It does not inspect Atmos object metadata. Tracks outside the rules play normally. Use a trusted Jellyfin server and an account with playback and download access. Only users who manage all music sources can configure this provider.
 
 ### File matching
 

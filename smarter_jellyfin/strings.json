@@ -25,7 +25,10 @@
     },
     "libraries": {
       "label": "Music libraries",
-      "description": "Select which Jellyfin music libraries to include in Music Assistant. Leave empty to include all music libraries."
+      "description": "Choose All music libraries or select one or more specific Jellyfin music libraries to include in Music Assistant.",
+      "options": {
+        "all": "All music libraries"
+      }
     },
     "enable_substitutions": {
       "label": "Use stereo substitutes",
@@ -39,9 +42,33 @@
       "label": "Substitute folder in Home Assistant",
       "description": "Choose a dedicated folder below /media. Match the relative folder and filename, allowing a different file extension."
     },
-    "eac3_only": {
-      "label": "Only substitute Dolby Digital Plus (E-AC-3)",
-      "description": "Turn off to match any audio codec inside the original folder."
+    "folder_pair": {
+      "label": "Folder pair {0}"
+    },
+    "add_folder_pair": {
+      "label": "Add folder pair"
+    },
+    "remove_folder_pair": {
+      "label": "Remove folder pair {0}"
+    },
+    "substitute_codecs": {
+      "label": "Codecs to substitute",
+      "description": "Choose All codecs or select one or more audio codecs inside the original folders to substitute.",
+      "options": {
+        "all": "All codecs",
+        "eac3": "Dolby Digital Plus (E-AC-3 / Atmos)",
+        "truehd": "Dolby TrueHD (Atmos)",
+        "ac3": "Dolby Digital (AC-3)",
+        "dts": "DTS / DTS-HD / DTS:X",
+        "flac": "FLAC",
+        "alac": "ALAC",
+        "aac": "AAC",
+        "mp3": "MP3",
+        "opus": "Opus",
+        "vorbis": "Vorbis (OGG)",
+        "pcm": "PCM / WAV",
+        "dsd": "DSD"
+      }
     },
     "fallback_to_jellyfin": {
       "label": "Play the original when no substitute is available",
@@ -61,11 +88,12 @@
     },
     "libraries": {
       "title": "Choose music libraries",
-      "description": "Select which Jellyfin music libraries to add to Music Assistant. Leave empty to include all music libraries."
+      "description": "Choose All music libraries or select one or more specific Jellyfin music libraries to add to Music Assistant."
     }
   },
   "errors": {
     "invalid_auth": "Invalid username or password. Check your Jellyfin credentials and try again.",
+    "libraries_all_conflict": "Choose either All music libraries or specific libraries, not both.",
     "quick_connect_timeout": "Quick Connect approval timed out. Try again.",
     "quick_connect_disabled": "Quick Connect is disabled on this Jellyfin server.",
     "server_timeout": "The Jellyfin server did not answer in time. Check the address and try again."

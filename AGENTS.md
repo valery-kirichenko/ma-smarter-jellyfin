@@ -27,7 +27,7 @@ Smarter Jellyfin is a standalone Music Assistant community provider (`domain: sm
 ### Identity & Substitution Boundary
 - Never alter Jellyfin item IDs, favorites targets, or playlist memberships. Substitution happens only when building `StreamDetails` in `get_stream_details()`.
 - Keep `smarter_jellyfin` isolated from the built-in `jellyfin` provider so both can load side by side without symbol collisions.
-- Library selection (`CONF_LIBRARIES = "libraries"`) filters `get_library_artists`, `get_library_albums`, `get_library_tracks`, and `search` (`artist`/`album`/`track`) to the chosen Jellyfin music library IDs. An empty list means all accessible music libraries (preserving backward compatibility); a non-empty list with no matching Jellyfin libraries must return empty rather than silently importing everything. `get_config_entries()` runs before `handle_async_init()` during load, so it must return `options=[]` when `self._client` is not yet initialized and populate live options (with cached fallback + disabled entries for stale stored IDs) once connected.
+- Library selection (`CONF_LIBRARIES = "libraries"`) is a required multi-select (`LIBRARIES_ALL = "all"` or one or more specific Jellyfin music library IDs; mixing `"all"` with specific IDs is rejected) that filters `get_library_artists`, `get_library_albums`, `get_library_tracks`, and `search` (`artist`/`album`/`track`). Selecting `["all"]` (also the settings default) includes all accessible music libraries; specific IDs with no matching Jellyfin libraries must return empty rather than silently importing everything. `get_config_entries()` runs before `handle_async_init()` during load, so it must return `options=[]` when `self._client` is not yet initialized and populate live options (leading with `"all"`, cached fallback on transient errors, and disabled entries for stale stored IDs) once connected.
 
 ### File Matching & Multi-Part Playback (`substitutions.py`)
 - Resolution order inside the matching relative folder:
@@ -42,7 +42,8 @@ Smarter Jellyfin is a standalone Music Assistant community provider (`domain: sm
 
 ### Local File Security (`StereoMaster.open_file`)
 - Every stereo file read (both during probing and during playback/seek via `open_local_file`) must go through `StereoMaster.open_file()`.
-- Enforce: substitute root strictly under `/media`, allowed `EXTENSIONS`, no `..`, no symlinks (`resolve(strict=True)` + `O_NOFOLLOW`), regular file (`S_ISREG`), and `/proc/self/fd/<fd>` re-verification on POSIX.
+- Enforce: every configured substitute pair root strictly under `/media`, allowed `EXTENSIONS`, no `..`, no symlinks (`resolve(strict=True)` + `O_NOFOLLOW`), regular file (`S_ISREG`), and `/proc/self/fd/<fd>` re-verification on POSIX.
+- Multiple folder pairs are configured via dynamic `ACTION` entries (`add_folder_pair`, `remove_folder_pair:<slot>`) with stable slot keys (`original_folder` / `substitute_folder` for slot 1, `original_folder_<slot>` / `substitute_folder_<slot>` for slots >= 2), matched by most specific original folder prefix first. Codec filtering uses the required multi-select `substitute_codecs` entry (`"all"` or one or more specific codecs).
 
 ### Loudness & Gapless Isolation (`loudness.py`)
 - Never copy Atmos loudness onto a stereo substitute. Read stereo ReplayGain / R128 tags (stripping NUL bytes from iTunes freeform atoms and splitting `R128_*_GAIN` on whitespace). For multi-part files, combine loudness via duration-weighted energy mean only when every part has a valid tag; otherwise return `None` so MA measures the concatenated stream.

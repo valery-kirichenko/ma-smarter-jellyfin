@@ -35,6 +35,7 @@ from music_assistant.models.audio_analysis import AudioAnalysisData
 from music_assistant.providers import jellyfin
 from music_assistant_models.config_entries import ProviderConfig
 from music_assistant_models.enums import (
+    ConfigEntryType,
     ContentType,
     CrossfadeMode,
     MediaType,
@@ -42,7 +43,11 @@ from music_assistant_models.enums import (
     StreamType,
     VolumeNormalizationMode,
 )
-from music_assistant_models.errors import MediaNotFoundError, QueueEmpty
+from music_assistant_models.errors import (
+    ActionUnavailable,
+    MediaNotFoundError,
+    QueueEmpty,
+)
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.translations import TRANSLATION_RESOLVER
@@ -89,6 +94,7 @@ async def verify(storage, stack):
             get=lambda key, default=None: default,
             get_raw_core_config_value=lambda domain, key, default: default,
             get_effective_player_queue_config_value=lambda qid, key, default: CONF_VALUE_DISABLED,
+            remove=MagicMock(),
         ),
     )
     mass.translations = TranslationController(mass)
@@ -127,13 +133,19 @@ async def verify(storage, stack):
         stereo_loudness,
     )
     from music_assistant.providers.smarter_jellyfin.substitutions import (
+        ACTION_ADD_FOLDER_PAIR,
+        CODECS_ALL,
+        CONF_SUBSTITUTE_CODECS,
+        FolderPair,
         StereoMaster,
+        codec_matches,
         duration_score,
         leading_track_key,
         normalize_stem,
         relative_name,
         title_similarity,
         title_tokens,
+        valid_codecs,
         valid_target,
     )
 
@@ -157,6 +169,7 @@ async def verify(storage, stack):
             side_effect=[
                 {"auth_method": "password"},
                 {"url": "https://test.invalid", "username": "example", "password": "dummy"},
+                {"libraries": ["all", "lib-atmos"]},
                 {"libraries": ["lib-atmos"]},
             ]
         ),
@@ -172,8 +185,17 @@ async def verify(storage, stack):
     assert session.finish.await_args.args[0]["username"] == "example"
     assert session.finish.await_args.kwargs["options"] == {"libraries": ["lib-atmos"]}
     lib_form_entries = session.form.await_args_list[2].args[0]
-    assert [opt.value for opt in lib_form_entries[0].options] == ["lib-music", "lib-atmos"]
-    assert [opt.title for opt in lib_form_entries[0].options] == ["Music", "Atmos"]
+    assert lib_form_entries[0].required and lib_form_entries[0].value is None
+    assert lib_form_entries[0].default_value is None and lib_form_entries[0].validate is None
+    assert [opt.value for opt in lib_form_entries[0].options] == [
+        source.LIBRARIES_ALL,
+        "lib-music",
+        "lib-atmos",
+    ]
+    assert [opt.title for opt in lib_form_entries[0].options] == [None, "Music", "Atmos"]
+    assert session.form.await_args_list[3].kwargs["errors"] == {
+        "libraries": "libraries_all_conflict"
+    }
 
     # Quick Connect + reconfigure preserves previously selected libraries and passes options.
     async def _run_qc_external(coro, **kwargs):
@@ -233,21 +255,141 @@ async def verify(storage, stack):
         provider if key == provider.instance_id else None
     )
     entries = await provider.get_config_entries()
-    assert len(entries) == 6 and all(e.requires_reload for e in entries)
+    assert len(entries) == 7
+    assert all(
+        e.requires_reload
+        for e in entries
+        if e.type not in (ConfigEntryType.ACTION, ConfigEntryType.DIVIDER)
+    )
     assert entries[0].key == source.CONF_LIBRARIES and entries[0].multi_value
+    assert entries[0].required and entries[0].default_value == [source.LIBRARIES_ALL]
     assert entries[0].options == []
+    codec_entry = next(e for e in entries if e.key == CONF_SUBSTITUTE_CODECS)
+    assert (
+        codec_entry.multi_value and codec_entry.required and codec_entry.default_value == ["eac3"]
+    )
+    assert codec_entry.options[0].value == CODECS_ALL
     default = ProviderConfig.parse(entries, raw)
     default.validate()
-    assert default.get_value(source.CONF_LIBRARIES) == []
-    assert not StereoMaster.from_config(default).prefix
+    assert default.get_value(source.CONF_LIBRARIES) == [source.LIBRARIES_ALL]
+    assert default.get_value(CONF_SUBSTITUTE_CODECS) == ["eac3"]
+    assert not StereoMaster.from_config(default).enabled
     assert default.get_value("substitute_folder") == "/media/stereo"
-    assert source.valid_libraries(["lib-music"]) and source.valid_libraries([])
+    assert source.valid_libraries([source.LIBRARIES_ALL]) and source.valid_libraries(["lib-music"])
+    assert not source.valid_libraries([]) and not source.valid_libraries(
+        [source.LIBRARIES_ALL, "lib-music"]
+    )
     assert not source.valid_libraries([""]) and not source.valid_libraries("lib-music")
+    assert valid_codecs([CODECS_ALL]) and valid_codecs(["eac3", "truehd", "dts"])
+    assert not valid_codecs([]) and not valid_codecs([CODECS_ALL, "eac3"])
+    assert not valid_codecs(["unknown-codec"]) and not valid_codecs("eac3")
+    assert codec_matches("e-ac-3", frozenset({"eac3"}))
+    assert codec_matches("ec3", frozenset({"eac3"}))
+    assert codec_matches("mp4a.a6", frozenset({"eac3"}))
+    assert not codec_matches("mp4a.a6", frozenset({"aac"}))
+    assert codec_matches("mp4a.a5", frozenset({"ac3"}))
+    assert codec_matches("mp4a.69", frozenset({"mp3"}))
+    assert codec_matches("mlp", frozenset({"truehd"}))
+    assert codec_matches("dca", frozenset({"dts"}))
+    assert codec_matches("dts-hd", frozenset({"dts"}))
+    assert codec_matches("pcm_s24le", frozenset({"pcm"}))
+    assert codec_matches("dsd_lsbf_planar", frozenset({"dsd"}))
+    assert codec_matches("mp4a.40.2", frozenset({"aac"}))
+    assert codec_matches(None, frozenset({CODECS_ALL}))
+    assert not codec_matches("aac", frozenset({"eac3", "truehd"}))
+    for bad_libraries in ([], [source.LIBRARIES_ALL, "lib-atmos"]):
+        try:
+            default.update({"libraries": bad_libraries})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Invalid libraries update was accepted: {bad_libraries!r}")
+    for bad_codecs in ([], [CODECS_ALL, "eac3"], ["bogus"]):
+        try:
+            default.update({CONF_SUBSTITUTE_CODECS: bad_codecs})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Invalid codecs update was accepted: {bad_codecs!r}")
+    # Verify dynamic folder pair add/remove actions and sequential display numbering.
+    provider.config = default
+    added_2 = await provider.handle_config_action(ACTION_ADD_FOLDER_PAIR)
+    assert any(e.key == "original_folder_2" for e in added_2)
+    assert any(e.key == "substitute_folder_2" for e in added_2)
+    added_3 = await provider.handle_config_action(ACTION_ADD_FOLDER_PAIR)
+    assert any(e.key == "original_folder_3" for e in added_3)
+    provider.config = ProviderConfig.parse(
+        added_3,
+        {
+            **raw,
+            "values": {
+                "enable_substitutions": True,
+                "original_folder": "/Atmos",
+                "substitute_folder": "/media/stereo",
+                "original_folder_2": "/Surround",
+                "substitute_folder_2": "/media/stereo-surround",
+                "original_folder_3": "/Spatial",
+                "substitute_folder_3": "/media/stereo-spatial",
+                CONF_SUBSTITUTE_CODECS: ["eac3", "truehd"],
+            },
+        },
+    )
+    provider.config.validate()
+    multi_master = StereoMaster.from_config(provider.config)
+    assert multi_master.pairs == (
+        FolderPair("/Atmos", Path("/media/stereo")),
+        FolderPair("/Surround", Path("/media/stereo-surround")),
+        FolderPair("/Spatial", Path("/media/stereo-spatial")),
+    )
+    assert multi_master.codecs == frozenset({"eac3", "truehd"})
+    mass.config.remove.reset_mock()
+    after_remove = await provider.handle_config_action("remove_folder_pair:2")
+    assert not any(e.key == "original_folder_2" for e in after_remove)
+    pair3_divider = next(e for e in after_remove if e.key == "folder_pair_3")
+    pair3_remove = next(e for e in after_remove if e.key == "remove_folder_pair_3")
+    assert pair3_divider.translation_params == ["2"] and pair3_remove.translation_params == ["2"]
+    removed_keys = [call.args[0] for call in mass.config.remove.call_args_list]
+    assert removed_keys == [
+        f"providers/{provider.instance_id}/values/original_folder_2",
+        f"providers/{provider.instance_id}/values/substitute_folder_2",
+    ]
+    # Empty extra pair does not block validation when enable_substitutions is False.
+    disabled_with_draft = ProviderConfig.parse(added_2, {**raw, "values": {}})
+    disabled_with_draft.validate()
+    # Cold-start reload discovers saved extra folder pairs from mass.config even before seeding.
+    stored_multi_values = {
+        "enable_substitutions": True,
+        "original_folder": "/Atmos",
+        "substitute_folder": "/media/stereo",
+        "original_folder_2": "/Surround",
+        "substitute_folder_2": "/media/stereo-surround",
+    }
+    orig_config_get = mass.config.get
+    mass.config.get = lambda key, default=None: (
+        stored_multi_values if key == f"providers/{provider.instance_id}/values" else default
+    )
+    fresh_provider = await source.setup(mass, manifest, ProviderConfig.parse([], raw))
+    fresh_entries = await fresh_provider.get_config_entries()
+    assert any(e.key == "original_folder_2" for e in fresh_entries)
+    fresh_cfg = ProviderConfig.parse(fresh_entries, {**raw, "values": stored_multi_values})
+    fresh_cfg.validate()
+    assert len(StereoMaster.from_config(fresh_cfg).pairs) == 2
+    mass.config.get = orig_config_get
+    for bad_action in ("remove_folder_pair:1", "remove_folder_pair:abc", "remove_folder_pair:²"):
+        try:
+            await provider.handle_config_action(bad_action)
+        except ActionUnavailable:
+            pass
+        else:
+            raise AssertionError(f"Invalid folder pair action was accepted: {bad_action}")
+    # Remove remaining extra slot 3 so subsequent tests use the base single-pair config.
+    await provider.handle_config_action("remove_folder_pair:3")
     raw["values"] = {
         "libraries": ["lib-atmos"],
         "enable_substitutions": True,
         "original_folder": "/Atmos",
         "substitute_folder": "/media/stereo",
+        CONF_SUBSTITUTE_CODECS: ["eac3"],
     }
     provider.config = ProviderConfig.parse(entries, raw)
     provider.config.validate()
@@ -255,12 +397,54 @@ async def verify(storage, stack):
         values = provider.config.to_dict()["values"]
         assert values["libraries"]["label"] == "Music libraries"
         assert values["libraries"]["category_label"] == "General"
+        assert values[CONF_SUBSTITUTE_CODECS]["label"] == "Codecs to substitute"
+        assert values[CONF_SUBSTITUTE_CODECS]["options"][0]["title"] == "All codecs"
+        assert values[ACTION_ADD_FOLDER_PAIR]["label"] == "Add folder pair"
         assert all(
             v["label"] and v["category_label"] == "Playback substitutions"
             for key, v in values.items()
             if key != "libraries"
         )
     await mass.translations.ensure_locale_loaded("ru_RU")
+    assert (
+        mass.translations.get_translation(
+            "config_entries.substitute_codecs.label", locale="ru_RU", owner=manifest.domain
+        )
+        == "Кодеки для замены"
+    )
+    assert (
+        mass.translations.get_translation(
+            "config_entries.substitute_codecs.options.all", locale="ru_RU", owner=manifest.domain
+        )
+        == "Все кодеки"
+    )
+    assert (
+        mass.translations.get_translation(
+            "config_entries.add_folder_pair.label", locale="ru_RU", owner=manifest.domain
+        )
+        == "Добавить пару папок"
+    )
+    assert (
+        mass.translations.get_translation(
+            "config_entries.folder_pair.label", locale="ru_RU", owner=manifest.domain, params=["2"]
+        )
+        == "Пара папок 2"
+    )
+    assert (
+        mass.translations.get_translation(
+            "errors.libraries_all_conflict", locale="ru_RU", owner=manifest.domain
+        )
+        == "Выберите либо «Все музыкальные библиотеки», либо конкретные библиотеки, но не оба варианта сразу."
+    )
+    assert (
+        mass.translations.get_translation(
+            "config_entries.remove_folder_pair.label",
+            locale="ru_RU",
+            owner=manifest.domain,
+            params=["2"],
+        )
+        == "Удалить пару папок 2"
+    )
     assert (
         mass.translations.get_translation(
             "config_categories.substitutions", locale="ru_RU", owner=manifest.domain
@@ -272,6 +456,12 @@ async def verify(storage, stack):
             "config_entries.libraries.label", locale="ru_RU", owner=manifest.domain
         )
         == "Музыкальные библиотеки"
+    )
+    assert (
+        mass.translations.get_translation(
+            "config_entries.libraries.options.all", locale="ru_RU", owner=manifest.domain
+        )
+        == "Все музыкальные библиотеки"
     )
     assert (
         mass.translations.get_translation(
@@ -365,6 +555,7 @@ async def verify(storage, stack):
     assert title_tokens("01 - 1999") == frozenset({"1999"})
     assert title_tokens("01 - Stereo") == frozenset({"stereo"})
     assert title_tokens("01 - Song (Live)") == frozenset({"song", "live"})
+    assert title_tokens("19-2000 (Remix)") == frozenset({"19", "2000", "remix"})
     assert title_tokens("01-03 - Alpha, Beta, Gamma (Remixed + Remastered)") == frozenset(
         {"alpha", "beta", "gamma", "remixed"}
     )
@@ -441,7 +632,9 @@ async def verify(storage, stack):
         album = target / "Album"
         album.mkdir(parents=True)
         provider._stereo = replace(
-            StereoMaster.from_config(provider.config), root=target, media=base
+            StereoMaster.from_config(provider.config),
+            pairs=(FolderPair("/Atmos", target),),
+            media=base,
         )
         assert (await stream()).stream_type == StreamType.HTTP
         # A previous version played Atmos and left loudness, failure, duration and unrelated data.
@@ -526,13 +719,13 @@ async def verify(storage, stack):
         await provider.set_favorite(item.item_id, MediaType.TRACK, False)
         await mass.cache.clear()
         del track["NormalizationGain"], track["AlbumNormalizationGain"]
-        provider._stereo = replace(provider._stereo, prefix="")
+        provider._stereo = replace(provider._stereo, pairs=())
         assert (await stream()).stream_type == StreamType.HTTP
         assert await stored() is None
         await measure(-24)
         assert (await stream()).stream_type == StreamType.HTTP
         assert (await stored()).loudness_integrated == -24
-        provider._stereo = replace(provider._stereo, prefix="/Atmos")
+        provider._stereo = replace(provider._stereo, pairs=(FolderPair("/Atmos", target),))
         assert (await stream()).stream_type == StreamType.LOCAL_FILE
         assert await stored() is None
         print("Source switches, tag edits, measurement reuse and loudness isolation passed.")
@@ -751,7 +944,97 @@ async def verify(storage, stack):
                 )
                 is None
             )
-        provider._stereo = replace(provider._stereo, eac3_only=False)
+        # Codec dropdown selection: match multiple chosen codecs and reject unselected ones.
+        provider._stereo = replace(provider._stereo, codecs=frozenset({"eac3", "truehd", "dts"}))
+        assert provider._stereo.resolve(
+            {**track, "MediaStreams": [{"Type": "Audio", "Codec": "truehd"}]},
+            provider.instance_id,
+            provider.logger,
+        )
+        assert provider._stereo.resolve(
+            {**track, "MediaStreams": [{"Type": "Audio", "Codec": "dts"}]},
+            provider.instance_id,
+            provider.logger,
+        )
+        assert (
+            provider._stereo.resolve(
+                {**track, "MediaStreams": [{"Type": "Audio", "Codec": "flac"}]},
+                provider.instance_id,
+                provider.logger,
+            )
+            is None
+        )
+        # Multi-pair routing: second pair matches its own root, more specific prefix wins,
+        # and open_local_file enforces that paths stay inside one of the configured roots.
+        target2 = base / "stereo2"
+        deluxe_root = base / "stereo_deluxe"
+        (target2 / "Surround").mkdir(parents=True)
+        (deluxe_root / "Album").mkdir(parents=True)
+        file_pair2 = target2 / "Surround" / "01 - Title.wav"
+        file_deluxe = deluxe_root / "Album" / "01 - Title.wav"
+        other_media_file = base / "unconfigured" / "01 - Title.wav"
+        other_media_file.parent.mkdir(parents=True)
+        for p in (file_pair2, file_deluxe, other_media_file):
+            with wave.open(str(p), "wb") as w:
+                w.setparams((2, 2, 44100, 0, "NONE", ""))
+                w.writeframes(pcm1)
+        provider._stereo = replace(
+            provider._stereo,
+            pairs=(
+                FolderPair("/Atmos", target),
+                FolderPair("/Surround", target2),
+                FolderPair("/Atmos/Deluxe", deluxe_root),
+            ),
+            codecs=frozenset({CODECS_ALL}),
+        )
+        assert provider._stereo.resolve(
+            {**track, "Path": "/Surround/Surround/01 - Title.m4a", "MediaStreams": []},
+            provider.instance_id,
+            provider.logger,
+        ).path == str(file_pair2)
+        assert provider._stereo.resolve(
+            {**track, "Path": "/Atmos/Deluxe/Album/01 - Title.m4a"},
+            provider.instance_id,
+            provider.logger,
+        ).path == str(file_deluxe)
+        # More specific pair failure does not silently fall through to a less specific parent pair.
+        parent_deluxe_file = target / "Deluxe" / "Album" / "01 - Missing.wav"
+        parent_deluxe_file.parent.mkdir(parents=True)
+        with wave.open(str(parent_deluxe_file), "wb") as w:
+            w.setparams((2, 2, 44100, 0, "NONE", ""))
+            w.writeframes(pcm1)
+        try:
+            replace(provider._stereo, fallback=False).resolve(
+                {**track, "Path": "/Atmos/Deluxe/Album/01 - Missing.m4a"},
+                provider.instance_id,
+                provider.logger,
+            )
+        except MediaNotFoundError:
+            pass
+        else:
+            raise AssertionError("More specific folder pair fell through to parent pair")
+        # Defense-in-depth: root equal to media root itself is rejected by open_file & resolve.
+        root_eq_media = StereoMaster(
+            pairs=(FolderPair("/Atmos", base),),
+            fallback=False,
+            media=base,
+            codecs=frozenset({CODECS_ALL}),
+        )
+        try:
+            root_eq_media.open_file(str(file_pair2), os.O_RDONLY)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("root == media was accepted by open_file")
+        with os.fdopen(await provider.open_local_file(str(file_pair2)), "rb") as fd:
+            assert fd.read(4) == b"RIFF"
+        try:
+            await provider.open_local_file(str(other_media_file))
+        except MediaNotFoundError:
+            pass
+        else:
+            raise AssertionError("File outside configured substitute pairs was accepted")
+        provider._stereo = replace(provider._stereo, pairs=(FolderPair("/Atmos", target),))
         assert provider._stereo.resolve(
             {**track, "MediaStreams": []}, provider.instance_id, provider.logger
         )
@@ -1193,28 +1476,42 @@ async def verify(storage, stack):
     )
     provider._client = lib_client
 
-    # Live config entries disambiguate duplicate names and mark stale stored IDs disabled.
+    # Live config entries include All libraries first, disambiguate names and flag stale IDs.
     provider.config = ProviderConfig.parse(
         entries, {**raw, "values": {**raw["values"], "libraries": ["lib-1", "stale-id"]}}
     )
     live_entries = await provider.get_config_entries()
     live_options = live_entries[0].options
     assert [(o.value, o.title, o.disabled) for o in live_options] == [
+        (source.LIBRARIES_ALL, None, False),
         ("lib-1", "Music (lib-1)", False),
         ("lib-2", "Music (lib-2)", False),
         ("lib-3", "Atmos", False),
         ("stale-id", "stale-id", True),
     ]
+    live_cfg = ProviderConfig.parse(
+        live_entries,
+        {**raw, "values": {**raw["values"], "libraries": [source.LIBRARIES_ALL]}},
+    )
+    with TRANSLATION_RESOLVER.set(mass.translations.get_translation):
+        all_opt = live_cfg.to_dict()["values"]["libraries"]["options"][0]
+        assert (
+            all_opt["value"] == source.LIBRARIES_ALL and all_opt["title"] == "All music libraries"
+        )
     # Network error while opening settings falls back to cached libraries.
     lib_client.get_media_folders.side_effect = ClientError("offline")
     fallback_entries = await provider.get_config_entries()
-    assert [o.value for o in fallback_entries[0].options] == ["lib-1", "lib-2", "lib-3", "stale-id"]
+    assert [o.value for o in fallback_entries[0].options] == [
+        source.LIBRARIES_ALL,
+        "lib-1",
+        "lib-2",
+        "lib-3",
+        "stale-id",
+    ]
     lib_client.get_media_folders.side_effect = None
 
-    # Empty libraries selection includes all music libraries and keeps search unfiltered.
-    provider.config = ProviderConfig.parse(
-        live_entries, {**raw, "values": {**raw["values"], "libraries": []}}
-    )
+    # All music libraries selection includes all music libraries and keeps search unfiltered.
+    provider.config = live_cfg
     assert [a.item_id async for a in provider.get_library_artists()] == [
         "ar-1",
         "ar-shared",

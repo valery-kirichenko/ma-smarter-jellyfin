@@ -30,6 +30,7 @@ from aiojellyfin.session import NotFound as SessionNotFound
 from aiojellyfin.session import SessionConfiguration
 from music_assistant.constants import (
     CONF_PASSWORD,
+    CONF_PROVIDERS,
     CONF_USERNAME,
     CONF_VERIFY_SSL,
     UNKNOWN_ARTIST,
@@ -51,6 +52,7 @@ from music_assistant_models.enums import (
     StreamType,
 )
 from music_assistant_models.errors import (
+    ActionUnavailable,
     InvalidDataError,
     LoginFailed,
     MediaNotFoundError,
@@ -95,7 +97,14 @@ from .parsers import (
     parse_track,
     set_api_key,
 )
-from .substitutions import StereoMaster, substitution_entries
+from .substitutions import (
+    ACTION_ADD_FOLDER_PAIR,
+    ACTION_REMOVE_FOLDER_PAIR_PREFIX,
+    StereoMaster,
+    extra_pair_slots,
+    pair_keys,
+    substitution_entries,
+)
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
@@ -108,6 +117,7 @@ CONF_ACCESS_TOKEN = "access_token"  # noqa: S105 - config key
 CONF_USER_ID = "user_id"
 CONF_DEVICE_ID = "device_id"
 CONF_LIBRARIES = "libraries"
+LIBRARIES_ALL = "all"
 AUTH_METHOD_PASSWORD = "password"  # noqa: S105 - config key
 AUTH_METHOD_QUICK_CONNECT = "quick_connect"
 SUPPORTED_FEATURES = {
@@ -138,10 +148,15 @@ def password_device_id(server_id: str, username: str) -> str:
 
 
 def valid_libraries(value: object) -> bool:
-    """Validate a list of Jellyfin library IDs."""
-    return isinstance(value, list) and all(
-        isinstance(item, str) and bool(item.strip()) for item in value
-    )
+    """Validate a non-empty list of Jellyfin library IDs or the all-libraries option."""
+    if not isinstance(value, list) or not value:
+        return False
+    cleaned: set[str] = set()
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            return False
+        cleaned.add(item.strip())
+    return LIBRARIES_ALL not in cleaned or len(cleaned) == 1
 
 
 def extract_music_libraries(response: Mapping[str, Any]) -> list[JellyMediaLibrary]:
@@ -161,8 +176,8 @@ def library_config_options(
     names = Counter(
         str(library.get(ITEM_KEY_NAME) or library[ITEM_KEY_ID]) for library in libraries
     )
-    options: list[ConfigValueOption] = []
-    seen_ids: set[str] = set()
+    options: list[ConfigValueOption] = [ConfigValueOption(value=LIBRARIES_ALL)]
+    seen_ids: set[str] = {LIBRARIES_ALL}
     for library in libraries:
         lib_id = str(library[ITEM_KEY_ID])
         if lib_id in seen_ids:
@@ -179,18 +194,22 @@ def library_config_options(
 
 
 def libraries_entry(
-    options: list[ConfigValueOption], *, value: ConfigValueType = None
+    options: list[ConfigValueOption],
+    *,
+    default_value: ConfigValueType = None,
+    value: ConfigValueType = None,
+    validate: Any = valid_libraries,
 ) -> ConfigEntry:
-    """Build the multi-select music library config entry."""
+    """Build the required multi-select music library config entry."""
     return ConfigEntry(
         key=CONF_LIBRARIES,
         type=ConfigEntryType.STRING,
-        required=False,
+        required=True,
         multi_value=True,
         options=options,
-        default_value=[],
+        default_value=default_value,
         value=value,
-        validate=valid_libraries,
+        validate=validate,
         requires_reload=True,
     )
 
@@ -247,6 +266,7 @@ class SmarterJellyfinProvider(MusicProvider):
 
     _client: Connection | None = None
     _cached_music_libraries: tuple[JellyMediaLibrary, ...] = ()
+    _draft_pair_slots: tuple[int, ...] = ()
     _verify_ssl: bool = True
     _supports_move: bool = False
     _playlist_permission_semaphore: asyncio.Semaphore
@@ -278,6 +298,15 @@ class SmarterJellyfinProvider(MusicProvider):
         # Cached track, album and playlist reads include Jellyfin's per-user Favorite flag.
         await self.mass.cache.delete(None, category=0, provider=self.instance_id)
 
+    def _pair_slots(self) -> list[int]:
+        """Return sorted extra substitution folder pair slots across saved and draft entries."""
+        keys: set[str] = set(self.config.values.keys())
+        stored_values = self.mass.config.get(f"{CONF_PROVIDERS}/{self.instance_id}/values")
+        if isinstance(stored_values, dict):
+            keys.update(stored_values.keys())
+        stored = extra_pair_slots(keys)
+        return sorted({*stored, *self._draft_pair_slots})
+
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return Config entries to setup this provider."""
         options: list[ConfigValueOption] = []
@@ -291,10 +320,41 @@ class SmarterJellyfinProvider(MusicProvider):
                 )
                 libraries = self._cached_music_libraries
             options = library_config_options(libraries, self._selected_library_ids())
-        return (libraries_entry(options), *substitution_entries())
+        return (
+            libraries_entry(options, default_value=[LIBRARIES_ALL]),
+            *substitution_entries(self._pair_slots()),
+        )
+
+    async def handle_config_action(self, action: str) -> tuple[ConfigEntry, ...]:
+        """Add or remove dynamic substitution folder pairs in provider settings."""
+        if action == ACTION_ADD_FOLDER_PAIR:
+            slots = self._pair_slots()
+            next_slot = max(slots, default=1) + 1
+            self._draft_pair_slots = tuple(sorted({*slots, next_slot}))
+            return await self.get_config_entries()
+        if action.startswith(ACTION_REMOVE_FOLDER_PAIR_PREFIX):
+            raw_slot = action.removeprefix(ACTION_REMOVE_FOLDER_PAIR_PREFIX)
+            if not (raw_slot.isascii() and raw_slot.isdigit()) or (slot := int(raw_slot)) < 2:
+                raise ActionUnavailable(f"Invalid folder pair slot: {raw_slot}")
+            self._draft_pair_slots = tuple(s for s in self._draft_pair_slots if s != slot)
+            for key in pair_keys(slot):
+                self.config.values.pop(key, None)
+                if hasattr(self.mass.config, "remove"):
+                    self.mass.config.remove(f"{CONF_PROVIDERS}/{self.instance_id}/values/{key}")
+            self.config.values.pop(f"folder_pair_{slot}", None)
+            self.config.values.pop(f"remove_folder_pair_{slot}", None)
+            if self._client is not None:
+                try:
+                    self._stereo = StereoMaster.from_config(self.config)
+                except ValueError:
+                    pass
+            return await self.get_config_entries()
+        result = await super().handle_config_action(action)
+        return result if isinstance(result, tuple) else ()
 
     async def update_config(self, config: ProviderConfig, changed_keys: set[str]) -> None:
         """Invalidate cached library/search reads when selected libraries change."""
+        self._draft_pair_slots = ()
         if f"values/{CONF_LIBRARIES}" in changed_keys:
             await forget_cached(self.search)
             await self.mass.cache.delete(None, category=0, provider=self.instance_id)
@@ -703,7 +763,7 @@ class SmarterJellyfinProvider(MusicProvider):
             jellyfin_track = await self._get_raw_track(item_id)
         except NotFound:
             raise MediaNotFoundError(f"Item {item_id} not found")
-        if media_type == MediaType.TRACK and self._stereo.prefix:
+        if media_type == MediaType.TRACK and self._stereo.enabled:
             replacement = await asyncio.to_thread(
                 self._stereo.resolve, jellyfin_track, self.instance_id, self.logger
             )
@@ -821,9 +881,12 @@ class SmarterJellyfinProvider(MusicProvider):
         raw = self.config.get_value(CONF_LIBRARIES)
         if not isinstance(raw, list):
             return ()
-        return tuple(
+        cleaned = tuple(
             dict.fromkeys(item.strip() for item in raw if isinstance(item, str) and item.strip())
         )
+        if not cleaned or LIBRARIES_ALL in cleaned:
+            return ()
+        return cleaned
 
     async def _get_all_music_libraries(self) -> list[JellyMediaLibrary]:
         """Return all Jellyfin music libraries the connected user can access."""

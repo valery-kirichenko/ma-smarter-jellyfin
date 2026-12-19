@@ -8,12 +8,16 @@ import os
 import re
 import stat
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import mutagen
-from music_assistant_models.config_entries import ConfigEntry, ProviderConfig
+from music_assistant_models.config_entries import (
+    ConfigEntry,
+    ConfigValueOption,
+    ProviderConfig,
+)
 from music_assistant_models.enums import ConfigEntryType, ContentType, StreamType
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import AudioFormat
@@ -97,6 +101,8 @@ def leading_track_key(stem: str) -> TrackKey | None:
 
 def _strip_track_prefix(stem: str) -> str:
     """Remove a leading track number, disc-track pair or range from a filename stem."""
+    if leading_track_key(stem) is None:
+        return stem
     if (match := _RANGE_PREFIX.match(stem)) and (
         match.group(1).isascii() and match.group(2).isascii()
     ):
@@ -224,6 +230,55 @@ def relative_name(path: str, prefix: str) -> PurePosixPath | None:
 
 DEFAULT_ORIGINAL = "/music/atmos"
 DEFAULT_SUBSTITUTE = "/media/stereo"
+CONF_ENABLE_SUBSTITUTIONS = "enable_substitutions"
+CONF_ORIGINAL_FOLDER = "original_folder"
+CONF_SUBSTITUTE_FOLDER = "substitute_folder"
+CONF_SUBSTITUTE_CODECS = "substitute_codecs"
+CONF_FALLBACK_TO_JELLYFIN = "fallback_to_jellyfin"
+ACTION_ADD_FOLDER_PAIR = "add_folder_pair"
+ACTION_REMOVE_FOLDER_PAIR_PREFIX = "remove_folder_pair:"
+CODECS_ALL = "all"
+SUPPORTED_CODECS: tuple[str, ...] = (
+    CODECS_ALL,
+    "eac3",
+    "truehd",
+    "ac3",
+    "dts",
+    "flac",
+    "alac",
+    "aac",
+    "mp3",
+    "opus",
+    "vorbis",
+    "pcm",
+    "dsd",
+)
+_SUPPORTED_CODEC_SET = frozenset(SUPPORTED_CODECS)
+_EXTRA_PAIR_KEY = re.compile(r"^(?:original|substitute)_folder_([2-9]\d*)$")
+
+
+@dataclass(frozen=True)
+class FolderPair:
+    """One original Jellyfin folder mapped to a local stereo substitute root."""
+
+    original: str
+    root: Path
+
+
+def pair_keys(slot: int) -> tuple[str, str]:
+    """Return the (original_folder, substitute_folder) config keys for a 1-based pair slot."""
+    if slot == 1:
+        return CONF_ORIGINAL_FOLDER, CONF_SUBSTITUTE_FOLDER
+    return f"{CONF_ORIGINAL_FOLDER}_{slot}", f"{CONF_SUBSTITUTE_FOLDER}_{slot}"
+
+
+def extra_pair_slots(keys: Iterable[str]) -> list[int]:
+    """Return sorted unique extra folder pair slots (>= 2) found in config keys."""
+    slots: set[int] = set()
+    for key in keys:
+        if match := _EXTRA_PAIR_KEY.fullmatch(key):
+            slots.add(int(match.group(1)))
+    return sorted(slots)
 
 
 def valid_original(value: object) -> bool:
@@ -247,74 +302,229 @@ def valid_target(value: object) -> bool:
     )
 
 
-def substitution_entries() -> tuple[ConfigEntry, ...]:
-    """Build fresh settings for each provider instance."""
-    switch = "enable_substitutions"
+def valid_codecs(value: object) -> bool:
+    """Validate a non-empty list of supported audio codecs or the all-codecs option."""
+    if not isinstance(value, list) or not value:
+        return False
+    cleaned: set[str] = set()
+    for item in value:
+        if not isinstance(item, str):
+            return False
+        token = item.strip().lower()
+        if token not in _SUPPORTED_CODEC_SET:
+            return False
+        cleaned.add(token)
+    return CODECS_ALL not in cleaned or len(cleaned) == 1
+
+
+def normalize_codec(codec: str) -> str:
+    """Map Jellyfin/FFmpeg audio codec identifiers onto supported codec option keys."""
+    raw = codec.strip().lower()
+    if raw in {"eac3", "ec3", "e-ac-3", "ec-3", "mp4a.a6"}:
+        return "eac3"
+    if raw in {"truehd", "mlp"}:
+        return "truehd"
+    if raw in {"ac3", "ac-3", "mp4a.a5"}:
+        return "ac3"
+    if raw in {"dts", "dca", "dts-hd", "dtshd", "dts_hd", "dts:x", "dtsx"}:
+        return "dts"
+    if raw.startswith("pcm") or raw in {"wav", "lpcm"}:
+        return "pcm"
+    if raw.startswith("dsd") or raw in {"dsf", "dff"}:
+        return "dsd"
+    if raw in {"ogg", "vorbis"}:
+        return "vorbis"
+    if raw in {"aac", "mp4a"} or raw.startswith("mp4a.40."):
+        return "aac"
+    if raw in {"mp3", "mpeg", "mp4a.69", "mp4a.6b"}:
+        return "mp3"
+    return raw
+
+
+def codec_matches(raw_codec: object, selected: frozenset[str]) -> bool:
+    """Return True when a Jellyfin audio stream codec matches the selected codec filter."""
+    if CODECS_ALL in selected:
+        return True
+    if not isinstance(raw_codec, str) or not raw_codec.strip():
+        return False
+    return normalize_codec(raw_codec) in selected
+
+
+def _prefix_depth(prefix: str) -> int:
+    """Count path components so more specific original folder prefixes match first."""
+    cls = PureWindowsPath if PureWindowsPath(prefix).drive else PurePosixPath
+    return len(cls(prefix).parts)
+
+
+def substitution_entries(extra_slots: Sequence[int] = ()) -> tuple[ConfigEntry, ...]:
+    """Build fresh substitution settings for a provider instance, including extra folder pairs."""
+    switch = CONF_ENABLE_SUBSTITUTIONS
     options = {"category": "substitutions", "requires_reload": True}
     dependent = {**options, "depends_on": switch}
-    return (
+    entries: list[ConfigEntry] = [
         ConfigEntry(key=switch, type=ConfigEntryType.BOOLEAN, default_value=False, **options),
         ConfigEntry(
-            key="original_folder",
+            key=CONF_ORIGINAL_FOLDER,
             type=ConfigEntryType.STRING,
             default_value=DEFAULT_ORIGINAL,
             validate=valid_original,
             **dependent,
         ),
         ConfigEntry(
-            key="substitute_folder",
+            key=CONF_SUBSTITUTE_FOLDER,
             type=ConfigEntryType.STRING,
             default_value=DEFAULT_SUBSTITUTE,
             validate=valid_target,
             **dependent,
         ),
-        ConfigEntry(key="eac3_only", type=ConfigEntryType.BOOLEAN, default_value=True, **dependent),
-        ConfigEntry(
-            key="fallback_to_jellyfin",
-            type=ConfigEntryType.BOOLEAN,
-            default_value=True,
-            **dependent,
-        ),
+    ]
+    for display_index, slot in enumerate(sorted({s for s in extra_slots if s >= 2}), start=2):
+        orig_key, sub_key = pair_keys(slot)
+        entries.extend(
+            (
+                ConfigEntry(
+                    key=f"folder_pair_{slot}",
+                    type=ConfigEntryType.DIVIDER,
+                    required=False,
+                    translation_key="folder_pair",
+                    translation_params=[str(display_index)],
+                    category="substitutions",
+                    depends_on=switch,
+                ),
+                ConfigEntry(
+                    key=orig_key,
+                    type=ConfigEntryType.STRING,
+                    required=True,
+                    default_value=None,
+                    validate=valid_original,
+                    translation_key=CONF_ORIGINAL_FOLDER,
+                    **dependent,
+                ),
+                ConfigEntry(
+                    key=sub_key,
+                    type=ConfigEntryType.STRING,
+                    required=True,
+                    default_value=None,
+                    validate=valid_target,
+                    translation_key=CONF_SUBSTITUTE_FOLDER,
+                    **dependent,
+                ),
+                ConfigEntry(
+                    key=f"remove_folder_pair_{slot}",
+                    type=ConfigEntryType.ACTION,
+                    action=f"{ACTION_REMOVE_FOLDER_PAIR_PREFIX}{slot}",
+                    required=False,
+                    translation_key="remove_folder_pair",
+                    translation_params=[str(display_index)],
+                    category="substitutions",
+                    depends_on=switch,
+                ),
+            )
+        )
+    entries.extend(
+        (
+            ConfigEntry(
+                key=ACTION_ADD_FOLDER_PAIR,
+                type=ConfigEntryType.ACTION,
+                action=ACTION_ADD_FOLDER_PAIR,
+                required=False,
+                category="substitutions",
+                depends_on=switch,
+            ),
+            ConfigEntry(
+                key=CONF_SUBSTITUTE_CODECS,
+                type=ConfigEntryType.STRING,
+                required=True,
+                multi_value=True,
+                options=[ConfigValueOption(value=codec) for codec in SUPPORTED_CODECS],
+                default_value=["eac3"],
+                validate=valid_codecs,
+                **dependent,
+            ),
+            ConfigEntry(
+                key=CONF_FALLBACK_TO_JELLYFIN,
+                type=ConfigEntryType.BOOLEAN,
+                default_value=True,
+                **dependent,
+            ),
+        )
     )
+    return tuple(entries)
 
 
 @dataclass(frozen=True)
 class StereoMaster:
-    """One read-only mapping for an administrator's Jellyfin account."""
+    """Read-only folder pair mappings for an administrator's Jellyfin account."""
 
-    prefix: str
-    root: Path
+    pairs: tuple[FolderPair, ...] = ()
     fallback: bool = True
     media: Path = Path("/media")
-    eac3_only: bool = True
+    codecs: frozenset[str] = frozenset({"eac3"})
+
+    @property
+    def enabled(self) -> bool:
+        """Return True when at least one substitution folder pair is configured."""
+        return bool(self.pairs)
 
     @classmethod
     def from_config(cls, config: ProviderConfig) -> StereoMaster:
         """Use only the current provider instance's settings."""
-        if not config.get_value("enable_substitutions", False):
-            return cls("", Path("/media"))
-        prefix = str(config.get_value("original_folder") or DEFAULT_ORIGINAL).strip()
-        target = str(config.get_value("substitute_folder") or DEFAULT_SUBSTITUTE).strip()
+        if not config.get_value(CONF_ENABLE_SUBSTITUTIONS, False):
+            return cls()
+        pairs: list[FolderPair] = []
+        prefix = str(config.get_value(CONF_ORIGINAL_FOLDER) or DEFAULT_ORIGINAL).strip()
+        target = str(config.get_value(CONF_SUBSTITUTE_FOLDER) or DEFAULT_SUBSTITUTE).strip()
         if not valid_original(prefix) or not valid_target(target):
             raise ValueError("Check the original and substitute folders in Smarter Jellyfin")
+        pairs.append(FolderPair(prefix, Path(target)))
+        for slot in extra_pair_slots(config.values.keys()):
+            orig_key, sub_key = pair_keys(slot)
+            raw_orig = config.get_value(orig_key)
+            raw_sub = config.get_value(sub_key)
+            extra_orig = str(raw_orig).strip() if isinstance(raw_orig, str) else ""
+            extra_sub = str(raw_sub).strip() if isinstance(raw_sub, str) else ""
+            if not extra_orig and not extra_sub:
+                continue
+            if not valid_original(extra_orig) or not valid_target(extra_sub):
+                raise ValueError("Check the original and substitute folders in Smarter Jellyfin")
+            pairs.append(FolderPair(extra_orig, Path(extra_sub)))
+        raw_codecs = config.get_value(CONF_SUBSTITUTE_CODECS)
+        codecs = (
+            frozenset(item.strip().lower() for item in raw_codecs)  # type: ignore[union-attr]
+            if valid_codecs(raw_codecs)
+            else frozenset({"eac3"})
+        )
         return cls(
-            prefix,
-            Path(target),
-            bool(config.get_value("fallback_to_jellyfin", True)),
-            eac3_only=bool(config.get_value("eac3_only", True)),
+            pairs=tuple(pairs),
+            fallback=bool(config.get_value(CONF_FALLBACK_TO_JELLYFIN, True)),
+            codecs=codecs,
         )
 
+    def _allowed_root_for(self, file: Path) -> Path | None:
+        """Return the validated substitute root containing file, or None if outside all roots."""
+        media_root = self.media.resolve(strict=True)
+        for pair in self.pairs:
+            try:
+                root = pair.root.resolve(strict=True)
+            except OSError:
+                continue
+            if (
+                root == pair.root
+                and root != media_root
+                and root.is_relative_to(media_root)
+                and file.is_relative_to(root)
+            ):
+                return root
+        return None
+
     def open_file(self, path: str, flags: int) -> int:
-        """Accept only regular files in the configured media directory, including on seek."""
+        """Accept only regular files in a configured media directory, including on seek."""
         file = Path(path)
-        root = self.root.resolve(strict=True)
         if (
-            not self.prefix
-            or not root.is_relative_to(self.media.resolve(strict=True))
-            or root != self.root
+            not self.pairs
             or file.suffix.lower() not in EXTENSIONS
-            or not file.is_relative_to(root)
             or ".." in file.parts
+            or self._allowed_root_for(file) is None
             or file.resolve(strict=True) != file
             or not file.is_file()
         ):
@@ -330,9 +540,9 @@ class StereoMaster:
             raise
         return fd
 
-    def _override(self, relative: PurePosixPath) -> list[Path] | None:
+    def _override(self, root: Path, relative: PurePosixPath) -> list[Path] | None:
         """Resolve a string or ordered list of relative targets from stereo-map.json."""
-        overrides = self.root / "stereo-map.json"
+        overrides = root / "stereo-map.json"
         if not overrides.is_file():
             return None
         if overrides.is_symlink() or overrides.stat().st_size > 4_000_000:
@@ -354,7 +564,7 @@ class StereoMaster:
             target = Path(entry)
             if target.is_absolute() or ".." in target.parts:
                 raise ValueError("Expected a relative target in stereo-map.json")
-            resolved.append(self.root / target)
+            resolved.append(root / target)
         return resolved
 
     def _explicit_range_parts(
@@ -533,19 +743,23 @@ class StereoMaster:
 
     def _resolve_probed(
         self,
+        root: Path,
         relative: PurePosixPath,
         expected_duration: float | None,
         fallback_title: str,
         logger,
     ) -> list[_ProbedFile]:
         """Use explicit override, exact stem or normalized stem first; fall back to scoring."""
-        if self.root.resolve(strict=True) != self.root or not self.root.is_relative_to(
-            self.media.resolve(strict=True)
+        media_root = self.media.resolve(strict=True)
+        if (
+            root.resolve(strict=True) != root
+            or root == media_root
+            or not root.is_relative_to(media_root)
         ):
             raise ValueError("Invalid stereo root")
-        if (override := self._override(relative)) is not None:
+        if (override := self._override(root, relative)) is not None:
             return [self._probe_file(file) for file in override]
-        expected = self.root.joinpath(*relative.parts)
+        expected = root.joinpath(*relative.parts)
         folder = expected.parent
         if folder.resolve(strict=True) != folder:
             raise ValueError("Symlink in stereo folder")
@@ -585,7 +799,7 @@ class StereoMaster:
             duration = float(info.length)
             if rate <= 0 or duration <= 0 or not math.isfinite(duration):
                 raise ValueError("Invalid sample rate or duration")
-            codec = getattr(info, "codec", "")
+            codec = getattr(info, "codec", None) or ""
             if codec.startswith("mp4a.40."):
                 codec = "aac"
             fmt = AudioFormat(
@@ -656,7 +870,7 @@ class StereoMaster:
 
     def resolve(self, track: dict, instance: str, logger) -> StreamDetails | None:
         """Decide on audio after the authenticated Jellyfin lookup, before stream creation."""
-        if not self.prefix:
+        if not self.pairs:
             return None
         sources = track.get("MediaSources") or []
         source = sources[0] if sources else {}
@@ -668,7 +882,7 @@ class StereoMaster:
             ),
             {},
         )
-        if self.eac3_only and str(audio.get("Codec", "")).lower() not in {"eac3", "e-ac-3", "ec-3"}:
+        if not codec_matches(audio.get("Codec"), self.codecs):
             return None
         if not track.get("CanDownload") or track.get("PlayAccess", "Full") != "Full":
             return None
@@ -676,39 +890,65 @@ class StereoMaster:
         path = track.get("Path") or source.get("Path")
         expected_duration = _expected_duration(track, source)
         fallback_title = str(track.get("Name") or "")
-        try:
-            if not path:
-                raise ValueError("Missing Jellyfin path")
-            relative = relative_name(path, self.prefix)
-            if relative is None:
-                return None
-            probed = self._resolve_probed(relative, expected_duration, fallback_title, logger)
-            details = self._build_stream_details(probed, item_id, instance)
-        except (
-            OSError,
-            ValueError,
-            TypeError,
-            AttributeError,
-            mutagen.MutagenError,
-        ) as err:
+        if not path:
             logger.warning(
                 "Stereo master unavailable for Jellyfin item %s (%s). %s",
                 item_id,
-                str(err) if type(err) is ValueError else type(err).__name__,
+                "Missing Jellyfin path",
                 "Using Jellyfin audio." if self.fallback else "Playback blocked.",
             )
             if self.fallback:
                 return None
-            raise MediaNotFoundError("No matching stereo master available") from err
-        if len(probed) == 1:
-            logger.info(
-                "Using stereo master for Jellyfin item %s (%s)", item_id, probed[0].file.suffix
-            )
-        else:
-            logger.info(
-                "Using %d stereo master parts for Jellyfin item %s (%s)",
-                len(probed),
-                item_id,
-                probed[0].file.suffix,
-            )
-        return details
+            raise MediaNotFoundError("No matching stereo master available")
+        matches: list[tuple[int, int, FolderPair, PurePosixPath]] = []
+        for idx, pair in enumerate(self.pairs):
+            try:
+                relative = relative_name(path, pair.original)
+            except ValueError:
+                continue
+            if relative is not None:
+                matches.append((-_prefix_depth(pair.original), idx, pair, relative))
+        if not matches:
+            return None
+        matches.sort(key=lambda item: (item[0], item[1]))
+        best_depth = matches[0][0]
+        matches = [item for item in matches if item[0] == best_depth]
+        first_err: Exception | None = None
+        for _, _, pair, relative in matches:
+            try:
+                probed = self._resolve_probed(
+                    pair.root, relative, expected_duration, fallback_title, logger
+                )
+                details = self._build_stream_details(probed, item_id, instance)
+            except (
+                OSError,
+                ValueError,
+                TypeError,
+                AttributeError,
+                mutagen.MutagenError,
+            ) as err:
+                if first_err is None:
+                    first_err = err
+                continue
+            if len(probed) == 1:
+                logger.info(
+                    "Using stereo master for Jellyfin item %s (%s)", item_id, probed[0].file.suffix
+                )
+            else:
+                logger.info(
+                    "Using %d stereo master parts for Jellyfin item %s (%s)",
+                    len(probed),
+                    item_id,
+                    probed[0].file.suffix,
+                )
+            return details
+        assert first_err is not None
+        logger.warning(
+            "Stereo master unavailable for Jellyfin item %s (%s). %s",
+            item_id,
+            str(first_err) if type(first_err) is ValueError else type(first_err).__name__,
+            "Using Jellyfin audio." if self.fallback else "Playback blocked.",
+        )
+        if self.fallback:
+            return None
+        raise MediaNotFoundError("No matching stereo master available") from first_err
