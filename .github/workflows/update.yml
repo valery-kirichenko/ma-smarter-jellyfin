@@ -1,0 +1,45 @@
+name: Update Music Assistant
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Use latest, enter a stable version, or use revision to release provider changes"
+        type: string
+        required: true
+        default: latest
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-smarter-jellyfin
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Prepare app version
+        id: prepare
+        env:
+          REQUESTED: ${{ inputs.version }}
+        run: |
+          python3 scripts/update.py -- "$REQUESTED"
+          if ! git diff --quiet -- smarter_jellyfin/config.yaml; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build and verify the provider before publishing
+        if: steps.prepare.outputs.changed == 'true'
+        run: docker build --pull --network=none --progress=plain smarter_jellyfin
+      - name: Publish to the Home Assistant repository
+        if: steps.prepare.outputs.changed == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add smarter_jellyfin/config.yaml smarter_jellyfin/Dockerfile smarter_jellyfin/CHANGELOG.md
+          git commit -m "Release Smarter Jellyfin $(head -1 smarter_jellyfin/CHANGELOG.md | cut -d' ' -f2)"
+          git push origin HEAD

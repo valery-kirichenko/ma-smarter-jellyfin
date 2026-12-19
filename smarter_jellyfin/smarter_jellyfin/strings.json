@@ -1,0 +1,70 @@
+{
+  "config_entries": {
+    "url": {
+      "label": "Server",
+      "description": "The url of the Jellyfin server to connect to."
+    },
+    "username": {
+      "label": "[%key:common::config_entries::username::label%]",
+      "description": "The username to authenticate to the remote server. For example 'media'."
+    },
+    "password": {
+      "label": "[%key:common::config_entries::password::label%]",
+      "description": "[%key:common::config_entries::password::description%]"
+    },
+    "verify_ssl": {
+      "label": "[%key:common::config_entries::verify_ssl::label%]",
+      "description": "[%key:common::config_entries::verify_ssl::description%]"
+    },
+    "auth_method": {
+      "label": "Sign-in method",
+      "options": {
+        "password": "Username and password",
+        "quick_connect": "Quick Connect"
+      }
+    },
+    "enable_substitutions": {
+      "label": "Use stereo substitutes",
+      "description": "Look up stereo masters when resolving playback. Original Jellyfin track IDs and favorites are preserved."
+    },
+    "original_folder": {
+      "label": "Original folder in Jellyfin",
+      "description": "Use the folder shown in Jellyfin Media Info, such as /music/atmos. Leave out the artist, album and track."
+    },
+    "substitute_folder": {
+      "label": "Substitute folder in Home Assistant",
+      "description": "Choose a dedicated folder below /media. Match the relative folder and filename, allowing a different file extension."
+    },
+    "eac3_only": {
+      "label": "Only substitute Dolby Digital Plus (E-AC-3)",
+      "description": "Turn off to match any audio codec inside the original folder."
+    },
+    "fallback_to_jellyfin": {
+      "label": "Play the original when no substitute is available",
+      "description": "When off, an eligible track with a missing, invalid or ambiguous match raises a playback error."
+    }
+  },
+  "setup_flow": {
+    "auth_method": {
+      "title": "Choose sign-in method"
+    },
+    "quick_connect": {
+      "title": "Connect to Jellyfin"
+    },
+    "quick_connect_approval": {
+      "title": "Approve Music Assistant",
+      "description": "Enter code {0} in Jellyfin Quick Connect to approve this connection."
+    }
+  },
+  "errors": {
+    "quick_connect_timeout": "Quick Connect approval timed out. Try again.",
+    "quick_connect_disabled": "Quick Connect is disabled on this Jellyfin server.",
+    "server_timeout": "The Jellyfin server did not answer in time. Check the address and try again."
+  },
+  "manifest": {
+    "description": "Play matching stereo masters while keeping your Jellyfin library, track favorites and playlists."
+  },
+  "config_categories": {
+    "substitutions": "Playback substitutions"
+  }
+}

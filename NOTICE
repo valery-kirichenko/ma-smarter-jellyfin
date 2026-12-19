@@ -1,0 +1,18 @@
+Smarter Jellyfin
+
+Derived from Music Assistant server 2.11.1, commit a94178f4a6bf5df58244fea618fc6e459e044150.
+https://github.com/music-assistant/server/tree/2.11.1/music_assistant/providers/jellyfin
+Copyright the Music Assistant contributors. Original provider contributors include
+@lokiberra and @afeldman1. Apache License 2.0.
+
+Smarter Jellyfin supplies its own provider domain, client name, setup flow, settings,
+stream selection and stereo file access. The bundled app configuration and AppArmor
+profile are based on the Music Assistant Home Assistant app.
+https://github.com/music-assistant/home-assistant-addon/tree/3d2c551b3b6b91f5012fbbe5134392668a57b5e7/music_assistant
+
+The provider SVG icons are copyright the Jellyfin contributors and retain their
+Creative Commons Attribution-ShareAlike 4.0 licenses.
+https://creativecommons.org/licenses/by-sa/4.0/
+https://jellyfin.org/
+
+This independent project is maintained separately from Jellyfin and Music Assistant.

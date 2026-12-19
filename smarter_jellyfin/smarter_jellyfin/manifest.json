@@ -1,0 +1,27 @@
+{
+  "type": "music",
+  "domain": "smarter_jellyfin",
+  "stage": "beta",
+  "name": "Smarter Jellyfin",
+  "description": "Play matching stereo masters while keeping your Jellyfin library, track favorites and playlists.",
+  "codeowners": [
+    "@valery-kirichenko"
+  ],
+  "provides": [
+    "artist",
+    "album",
+    "track",
+    "playlist"
+  ],
+  "credits": [
+    "Derived from the [Music Assistant Jellyfin provider](https://github.com/music-assistant/server/tree/2.11.1/music_assistant/providers/jellyfin) by @lokiberra, @afeldman1 and contributors.",
+    "[aiojellyfin](https://github.com/Jc2k/aiojellyfin)"
+  ],
+  "requirements": [
+    "aiojellyfin==0.14.1"
+  ],
+  "documentation": "https://github.com/valery-kirichenko/ma-smarter-jellyfin#configuration",
+  "multi_instance": true,
+  "self_service": false,
+  "support_url": "https://github.com/valery-kirichenko/ma-smarter-jellyfin/issues"
+}
