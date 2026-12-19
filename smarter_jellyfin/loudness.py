@@ -16,6 +16,10 @@ from music_assistant.controllers.streams.constants import (
     AA_TABLE_ANALYSIS,
     AA_TABLE_FAILURES,
 )
+from music_assistant.helpers.audio import (
+    MEASURED_DURATION_CACHE_CATEGORY,
+    MEASURED_DURATION_CACHE_PROVIDER,
+)
 from music_assistant_models.enums import MediaType, StreamType
 
 if TYPE_CHECKING:
@@ -115,6 +119,12 @@ class MasterLoudness:
                     await analysis.database.delete(
                         AA_TABLE_FAILURES, {**match, "aa_provider_domain": LOUDNESS_ANALYSIS_DOMAIN}
                     )
+                # Drop stale measured duration so gapless/file delivery uses the new recording's length.
+                await self.mass.cache.delete(
+                    stream.uri,
+                    provider=MEASURED_DURATION_CACHE_PROVIDER,
+                    category=MEASURED_DURATION_CACHE_CATEGORY,
+                )
             if stream.loudness is not None:
                 await analysis.set_track_loudness(
                     item_id=stream.item_id,

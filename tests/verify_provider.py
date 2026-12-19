@@ -13,23 +13,37 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+from music_assistant.constants import CONF_VALUE_DISABLED
 from music_assistant.controllers.cache import CacheController
 from music_assistant.controllers.community_catalog.loader import ProviderLoader
+from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_analysis import (
     LOUDNESS_ANALYSIS_DOMAIN,
     LOUDNESS_PROVIDER_PRIORITY,
     SMART_FADES_ANALYSIS_DOMAIN,
     AudioAnalysisController,
 )
+from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from music_assistant.controllers.streams.file_stream import declared_frames
 from music_assistant.controllers.translations import TranslationController
+from music_assistant.helpers.audio import get_measured_duration, store_measured_duration
 from music_assistant.helpers.provider_manifest import read_manifest_file
 from music_assistant.helpers.util import load_provider_module
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.audio_analysis import AudioAnalysisData
 from music_assistant.providers import jellyfin
 from music_assistant_models.config_entries import ProviderConfig
-from music_assistant_models.enums import MediaType, ProviderTier, StreamType
-from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.enums import (
+    ContentType,
+    CrossfadeMode,
+    MediaType,
+    ProviderTier,
+    StreamType,
+    VolumeNormalizationMode,
+)
+from music_assistant_models.errors import MediaNotFoundError, QueueEmpty
+from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.translations import TRANSLATION_RESOLVER
 from mutagen.id3 import TXXX
 from mutagen.wave import WAVE
@@ -49,12 +63,18 @@ async def verify(storage, stack):
     mass = SimpleNamespace(
         storage_path=storage,
         cache_path=storage,
+        loop=asyncio.get_running_loop(),
+        create_task=lambda coro, *a, **kw: asyncio.create_task(coro),
         logger=logging.getLogger(__name__),
         get_providers=lambda kind: [
             SimpleNamespace(domain=LOUDNESS_ANALYSIS_DOMAIN, available=True),
             SimpleNamespace(domain=SMART_FADES_ANALYSIS_DOMAIN, available=True),
         ],
-        config=SimpleNamespace(get_raw_core_config_value=lambda domain, key, default: default),
+        config=SimpleNamespace(
+            get=lambda key, default=None: default,
+            get_raw_core_config_value=lambda domain, key, default: default,
+            get_effective_player_queue_config_value=lambda qid, key, default: CONF_VALUE_DISABLED,
+        ),
     )
     mass.translations = TranslationController(mass)
     mass.cache = CacheController(mass)
@@ -113,7 +133,12 @@ async def verify(storage, stack):
         "values": {},
     }
     provider = await source.setup(mass, manifest, ProviderConfig.parse([], raw))
-    mass.get_provider = lambda key: provider if key == provider.instance_id else None
+    mass.providers = [provider]
+    mass.music = SimpleNamespace(providers=[provider])
+    mass.players = SimpleNamespace(get_player=lambda pid: None)
+    mass.get_provider = lambda key, return_unavailable=False: (
+        provider if key == provider.instance_id else None
+    )
     entries = await provider.get_config_entries()
     assert len(entries) == 5 and all(e.requires_reload for e in entries)
     default = ProviderConfig.parse(entries, raw)
@@ -173,6 +198,8 @@ async def verify(storage, stack):
         "CanDownload": True,
         "PlayAccess": "Full",
         "Path": "/Atmos/Album/01 - Title.m4a",
+        "Album": "Album",
+        "AlbumId": "alb001",
         "MediaSources": [{"Container": "m4a"}],
         "MediaStreams": [{"Type": "Audio", "Codec": "eac3", "Channels": 6, "SampleRate": 48000}],
         "ImageTags": {},
@@ -229,7 +256,9 @@ async def verify(storage, stack):
             StereoMaster.from_config(provider.config), root=target, media=base
         )
         assert (await stream()).stream_type == StreamType.HTTP
-        # A previous version played Atmos and left loudness, failure and unrelated analysis in MA.
+        # A previous version played Atmos and left loudness, failure, duration and unrelated data.
+        track_uri = f"{provider.instance_id}://track/{item.item_id}"
+        await store_measured_duration(mass, track_uri, 2.4)
         await aa.set_track_loudness(item.item_id, provider.instance_id, -24, -23)
         await aa.set_track_loudness("other", provider.instance_id, -17)
         await measure(-25)
@@ -247,15 +276,17 @@ async def verify(storage, stack):
         )
         assert (await stored()).loudness_integrated == -24
         file = album / "01 - Title.wav"
+        pcm1 = b"\x11\x22\x33\x44" * 44100
         with wave.open(str(file), "wb") as w:
             w.setparams((2, 2, 44100, 0, "NONE", ""))
-            w.writeframes(bytes(44100 * 4))
+            w.writeframes(pcm1)
         result = await stream()
         assert result.stream_type == StreamType.LOCAL_FILE and result.path == str(file)
         assert result.item_id == item.item_id and result.provider == provider.instance_id
         assert result.audio_format.channels == 2 and result.audio_format.sample_rate == 44100
         assert result.duration == 1 and result.loudness is None
         assert await stored() is None
+        assert await get_measured_duration(mass, track_uri) is None
         assert (await stored("other")).loudness_integrated == -17
         assert [f["item_id"] for f in await aa.get_failures(LOUDNESS_ANALYSIS_DOMAIN)] == ["other"]
         assert (
@@ -264,8 +295,13 @@ async def verify(storage, stack):
             )
         ).bpm == 120.0
         await measure(-11)
-        # Favorite edits (category 0) and standard cache clears must keep the source marker.
+        await store_measured_duration(mass, track_uri, 1.0)
+        # Favorite edits (category 0) keep both the source marker and measured duration.
         await provider.set_favorite(item.item_id, MediaType.TRACK, True)
+        await stream()
+        assert (await stored()).loudness_integrated == -11
+        assert await get_measured_duration(mass, track_uri) == 1.0
+        # Standard cache clears must also keep the persistent source marker.
         await mass.cache.clear()
         await stream()
         assert (await stored()).loudness_integrated == -11
@@ -312,6 +348,112 @@ async def verify(storage, stack):
         assert (await stream()).stream_type == StreamType.LOCAL_FILE
         assert await stored() is None
         print("Source switches, tag edits, measurement reuse and loudness isolation passed.")
+        # Verify gapless flow concatenation, exact file frame length, and same-album no-crossfade.
+        track2 = {**track, "Id": "track002", "Name": "Next", "Path": "/Atmos/Album/02 - Next.m4a"}
+        file2 = album / "02 - Next.wav"
+        pcm2 = b"\x55\x66\x77\x88" * 22050
+        with wave.open(str(file2), "wb") as w:
+            w.setparams((2, 2, 44100, 0, "NONE", ""))
+            w.writeframes(pcm2)
+        tracks_by_id = {track["Id"]: track, track2["Id"]: track2}
+        client._session.get_json = AsyncMock(
+            side_effect=lambda path, params=None: tracks_by_id[path.rsplit("/", 1)[-1]]
+        )
+        sd1 = await provider.get_stream_details("track001", MediaType.TRACK)
+        sd2 = await provider.get_stream_details("track002", MediaType.TRACK)
+        assert provider.max_concurrent_streams is None
+        assert (sd1.duration, sd2.duration) == (1.0, 0.5)
+        item2 = source.parse_track(provider.logger, provider.instance_id, client, track2)
+        q1 = QueueItem.from_media_item("q1", item)
+        q2 = QueueItem.from_media_item("q1", item2)
+        q1.streamdetails, q2.streamdetails = sd1, sd2
+        sd1.queue_id = sd2.queue_id = "q1"
+        pcm_fmt = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16)
+
+        async def _wav_chunks(details):
+            with (
+                os.fdopen(await provider.open_local_file(details.path), "rb") as fd,
+                wave.open(fd, "rb") as reader,
+            ):
+                yield reader.readframes(reader.getnframes())
+
+        for qitem, expected_frames in ((q1, 44100), (q2, 22050)):
+            buf = AudioBuffer(pcm_fmt)
+            buf.fill(_wav_chunks(qitem.streamdetails), source_name=qitem.name)
+            await buf.ready.wait()
+            while buf.is_buffering:
+                await asyncio.sleep(0)
+            qitem.streamdetails.buffer = buf
+            # Atmos catalog duration was 2s, but virtual file delivery uses the exact stereo length.
+            assert qitem.duration == 2
+            assert declared_frames(qitem, 44100) == expected_frames
+
+        streams_audio = StreamsAudio(mass)
+        queue_obj = SimpleNamespace(
+            queue_id="q1",
+            display_name="Test",
+            flow_mode=False,
+            overlay_enabled=False,
+            overlay_source=None,
+        )
+        pq_data = SimpleNamespace(session_id="sess1", flow_mode_stream_log=[])
+        loaded_ids: list[str] = []
+
+        async def _load_next(queue_id, current_id):
+            if current_id == q1.queue_item_id:
+                return q2
+            raise QueueEmpty
+
+        mass.streams = SimpleNamespace(
+            audio_analysis=aa,
+            audio=streams_audio,
+            audio_processing=MagicMock(),
+            get_config_value=lambda key, return_type=None: VolumeNormalizationMode.DISABLED.value,
+            get_crossfade_mode=lambda q: CrossfadeMode.DISABLED,
+            source_normalizes_audio=lambda sd: False,
+        )
+        mass.player_queues = SimpleNamespace(
+            queue_data=lambda qid: pq_data,
+            queue_data_or_none=lambda qid: pq_data if qid == "q1" else None,
+            get=lambda qid: queue_obj if qid == "q1" else None,
+            get_next_item=lambda qid, item_id: q2 if item_id == q1.queue_item_id else None,
+            load_next_queue_item=_load_next,
+            track_loaded_in_buffer=lambda qid, item_id: loaded_ids.append(item_id),
+            prepare_next_audio_buffer=lambda qid, item_id: None,
+            release_unneeded_audio=lambda qid: None,
+            register_audio_buffer=lambda *a, **kw: None,
+            track_fully_buffered=lambda *a, **kw: None,
+            queue_buffer_completed=lambda *a, **kw: None,
+            wants_audio=lambda *a, **kw: True,
+            fading_into=lambda *a, **kw: False,
+            keeps_stream_slot=lambda *a, **kw: False,
+            has_stream_slot_to_take_over=lambda *a, **kw: False,
+            refuse_held_stream_slot=lambda *a, **kw: False,
+            audio_in_scope=lambda *a, **kw: True,
+            keep_play_start=lambda *a, **kw: None,
+            take_over_stream_slot=lambda *a, **kw: None,
+            player_id_for=lambda qid: qid,
+            report_source_failure=lambda *a, **kw: (_ for _ in ()).throw(
+                AssertionError("Unexpected source failure")
+            ),
+        )
+        assert not streams_audio.crossfade_allowed(
+            q1, CrossfadeMode.STANDARD_CROSSFADE, flow_mode=True, next_queue_item=q2
+        )
+        flow_pcm = b"".join(
+            [
+                chunk
+                async for chunk in streams_audio.get_queue_flow_stream(
+                    queue_obj, q1, pcm_fmt, session_id="sess1"
+                )
+            ]
+        )
+        assert flow_pcm == pcm1 + pcm2
+        assert loaded_ids == [q1.queue_item_id, q2.queue_item_id]
+        assert [round(e.seconds_streamed, 3) for e in pq_data.flow_mode_stream_log] == [1.0, 0.5]
+        file2.unlink()
+        client._session.get_json = AsyncMock(return_value=track)
+        print("Gapless flow continuity, exact file frame length and same-album checks passed.")
         with os.fdopen(await provider.open_local_file(result.path), "rb") as handle:
             handle.seek(8)
             assert handle.read(4) == b"WAVE"
@@ -349,7 +491,66 @@ async def verify(storage, stack):
                 assert match.audio_format.channels == 2 and match.audio_format.sample_rate == 44100
                 encoded.unlink()
             wav.rename(file)
-            print("FLAC, AAC and ALAC substitutions passed.")
+            # Also verify real ffmpeg gapless decoding across two consecutive stereo FLAC files.
+            flac1, flac2 = album / "01 - Title.flac", album / "02 - Next.flac"
+            wav2 = base / "fixture2.wav"
+            with wave.open(str(wav2), "wb") as w:
+                w.setparams((2, 2, 44100, 0, "NONE", ""))
+                w.writeframes(pcm2)
+            for src_wav, dst_flac in ((file, flac1), (wav2, flac2)):
+                proc = await asyncio.create_subprocess_exec(
+                    ffmpeg, "-loglevel", "error", "-i", str(src_wav), "-c:a", "flac", str(dst_flac)
+                )
+                assert await proc.wait() == 0
+            file.unlink()
+            client._session.get_json = AsyncMock(
+                side_effect=lambda path, params=None: tracks_by_id[path.rsplit("/", 1)[-1]]
+            )
+            fsd1 = await provider.get_stream_details("track001", MediaType.TRACK)
+            fsd2 = await provider.get_stream_details("track002", MediaType.TRACK)
+            fq1, fq2 = QueueItem.from_media_item("q1", item), QueueItem.from_media_item("q1", item2)
+            fq1.streamdetails, fq2.streamdetails = fsd1, fsd2
+            fsd1.queue_id = fsd2.queue_id = "q1"
+            for qitem in (fq1, fq2):
+                buf = AudioBuffer(pcm_fmt)
+                buf.fill(
+                    streams_audio.get_media_stream(qitem.streamdetails, pcm_fmt, slot_holder=buf),
+                    source_name=qitem.name,
+                )
+                await buf.ready.wait()
+                while buf.is_buffering:
+                    await asyncio.sleep(0)
+                assert not buf.has_error, buf._producer_error
+                qitem.streamdetails.buffer = buf
+
+            async def _load_next_flac(queue_id, current_id):
+                if current_id == fq1.queue_item_id:
+                    return fq2
+                raise QueueEmpty
+
+            pq_data.flow_mode_stream_log = []
+            mass.player_queues.load_next_queue_item = _load_next_flac
+            mass.player_queues.get_next_item = lambda qid, item_id: (
+                fq2 if item_id == fq1.queue_item_id else None
+            )
+            ffmpeg_flow_pcm = b"".join(
+                [
+                    chunk
+                    async for chunk in streams_audio.get_queue_flow_stream(
+                        queue_obj, fq1, pcm_fmt, session_id="sess1"
+                    )
+                ]
+            )
+            assert ffmpeg_flow_pcm == pcm1 + pcm2
+            assert declared_frames(fq1, 44100) == 44100 and declared_frames(fq2, 44100) == 22050
+            await asyncio.sleep(0.05)
+            flac1.unlink()
+            flac2.unlink()
+            with wave.open(str(file), "wb") as w:
+                w.setparams((2, 2, 44100, 0, "NONE", ""))
+                w.writeframes(pcm1)
+            client._session.get_json = AsyncMock(return_value=track)
+            print("FLAC, AAC, ALAC and ffmpeg gapless flow substitutions passed.")
         for changes in (
             {"Path": "/Other/Album/01 - Title.m4a"},
             {"PlayAccess": "None"},
