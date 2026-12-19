@@ -49,7 +49,7 @@ The relative folder must match. Inside that folder, Smarter Jellyfin resolves tw
 1. An explicit entry in `stereo-map.json` (single relative path, or an ordered list of relative paths when one Atmos file combines multiple stereo tracks).
 2. Exact filename stem match (ignoring extension).
 3. Normalized filename stem match (ignoring case, punctuation/special symbols and leading zeroes on numbers).
-4. Leading track number match (ignoring leading zeroes), including a leading track-number range such as `01-03 - Suite.m4a` matching individual stereo files `01 - ...`, `02 - ...`, `03 - ...` in order.
+4. Scored fallback across single-file and multi-part candidates (explicit leading track ranges such as `01-03 - ...` as well as contiguous numbered tracks whose titles and combined duration match), combining leading track numbers, edition-cleaned title similarity and Jellyfin-vs-stereo duration agreement with a confidence threshold and runner-up margin so shifted or mismatched tracks are not substituted by mistake.
 
 A missing, incomplete, ambiguous or unreadable match follows the fallback setting. Multi-part stereo matches must share the same audio format (codec, sample rate, bit depth and two channels) so Music Assistant can concatenate them gaplessly. Avoid symlinks.
 

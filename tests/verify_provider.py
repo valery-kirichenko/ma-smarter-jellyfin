@@ -112,9 +112,12 @@ async def verify(storage, stack):
     )
     from music_assistant.providers.smarter_jellyfin.substitutions import (
         StereoMaster,
+        duration_score,
         leading_track_key,
         normalize_stem,
         relative_name,
+        title_similarity,
+        title_tokens,
         valid_target,
     )
 
@@ -221,6 +224,24 @@ async def verify(storage, stack):
     assert leading_track_key("1-03 - Disc One Track Three") == ("disc_track", 1, 3)
     assert leading_track_key("2-01 - Disc Two Track One") == ("disc_track", 2, 1)
     assert leading_track_key("Intro") is None
+    assert title_tokens("01 - Don't Stop (2024 Remaster) [Dolby Atmos]") == frozenset(
+        {"dont", "stop"}
+    )
+    assert title_tokens("01 - 1999") == frozenset({"1999"})
+    assert title_tokens("01 - Stereo") == frozenset({"stereo"})
+    assert title_tokens("01 - Song (Live)") == frozenset({"song", "live"})
+    assert title_tokens("01-03 - Alpha, Beta, Gamma (Remixed + Remastered)") == frozenset(
+        {"alpha", "beta", "gamma", "remixed"}
+    )
+    assert title_similarity(frozenset({"a", "b"}), frozenset({"a", "b"})) == 1.0
+    assert title_similarity(frozenset({"a", "b"}), frozenset({"a", "c"})) == 0.5
+    assert title_similarity(frozenset(), frozenset({"a"})) == 0.0
+    assert duration_score(180.0, 181.5) == 35.0
+    assert duration_score(180.0, 184.0) == 25.0
+    assert duration_score(180.0, 190.0) == 10.0
+    assert duration_score(180.0, 200.0) == -15.0
+    assert duration_score(180.0, 220.0) == -40.0
+    assert duration_score(9.0, 3.0) == -40.0
     print("Provider manifest, configuration, labels, sign-in flow and folder boundaries passed.")
 
     track = {
@@ -632,11 +653,12 @@ async def verify(storage, stack):
         }
         step2_sd = provider._stereo.resolve(step2_track, provider.instance_id, provider.logger)
         assert step2_sd is not None and step2_sd.path == str(part_files[3])
-        # Step 3 (single): leading track number matches despite different title and zero padding.
+        # Step 3 (single): same track number + matching duration confirms a different title.
         step3_single = {
             **track,
             "Id": "track_step3_single",
             "Path": "/Atmos/Suite/5 - Atmos Title.m4a",
+            "RunTimeTicks": 30_000_000,
         }
         step3_sd = provider._stereo.resolve(step3_single, provider.instance_id, provider.logger)
         assert step3_sd is not None and step3_sd.path == str(part_files[4])
@@ -645,6 +667,7 @@ async def verify(storage, stack):
             **track,
             "Id": "track_range",
             "Path": "/Atmos/Suite/01-03 - Alpha, Beta, Gamma (Remixed + Remastered).m4a",
+            "RunTimeTicks": 90_000_000,
         }
         client._session.get_json = AsyncMock(return_value=range_track)
         range_sd = await provider.get_stream_details("track_range", MediaType.TRACK)
@@ -655,6 +678,116 @@ async def verify(storage, stack):
         ]
         assert round(range_sd.duration, 3) == 9.0 and range_sd.loudness is None
         assert [p.duration for p in range_sd.path] == [3.0, 3.0, 3.0]
+        # Scored fallback: generic suite title on explicit range still matches via range + duration.
+        generic_range_sd = provider._stereo.resolve(
+            {**range_track, "Path": "/Atmos/Suite/01-03 - Full Suite.m4a"},
+            provider.instance_id,
+            provider.logger,
+        )
+        assert isinstance(generic_range_sd.path, list) and [
+            p.path for p in generic_range_sd.path
+        ] == [str(part_files[0]), str(part_files[1]), str(part_files[2])]
+        # Scored fallback: combined Atmos file without a range prefix matches contiguous parts.
+        implicit_sd = provider._stereo.resolve(
+            {**range_track, "Path": "/Atmos/Suite/01 - Alpha, Beta, Gamma (Dolby Atmos).m4a"},
+            provider.instance_id,
+            provider.logger,
+        )
+        assert isinstance(implicit_sd.path, list) and [p.path for p in implicit_sd.path] == [
+            str(part_files[0]),
+            str(part_files[1]),
+            str(part_files[2]),
+        ]
+        # Scored fallback: shifted track number prefers matching title + duration over wrong track.
+        shifted_sd = provider._stereo.resolve(
+            {
+                **track,
+                "Id": "track_shifted",
+                "Path": "/Atmos/Suite/05 - Beta (Remixed + Dolby Atmos).m4a",
+                "RunTimeTicks": 30_000_000,
+            },
+            provider.instance_id,
+            provider.logger,
+        )
+        assert shifted_sd is not None and shifted_sd.path == str(part_files[1])
+        # Scored fallback: unnumbered file with edition suffix matches both with & without duration.
+        standalone = suite_dir / "Standalone.wav"
+        with wave.open(str(standalone), "wb") as w:
+            w.setparams((2, 2, 44100, 0, "NONE", ""))
+            w.writeframes(pcm_a)
+        for ticks in (30_000_000, None):
+            unnum_sd = provider._stereo.resolve(
+                {
+                    **track,
+                    "Id": "track_unnum",
+                    "Path": "/Atmos/Suite/Standalone (Dolby Atmos).m4a",
+                    "RunTimeTicks": ticks,
+                },
+                provider.instance_id,
+                provider.logger,
+            )
+            assert unnum_sd is not None and unnum_sd.path == str(standalone)
+        standalone.unlink()
+        # Scored fallback safety checks: reject wrong-duration, no-duration track-only & ambiguous.
+        strict_stereo = replace(provider._stereo, fallback=False)
+        for label, bad_track in (
+            (
+                "duration mismatch on same track number",
+                {
+                    **track,
+                    "Path": "/Atmos/Suite/05 - Different Song.m4a",
+                    "RunTimeTicks": 900_000_000,
+                },
+            ),
+            (
+                "missing duration on track-number-only match",
+                {
+                    **track,
+                    "Path": "/Atmos/Suite/05 - Different Song.m4a",
+                    "RunTimeTicks": None,
+                },
+            ),
+            (
+                "radio edit duration mismatch",
+                {
+                    **track,
+                    "Path": "/Atmos/Suite/01 - Alpha (Radio Edit).m4a",
+                    "RunTimeTicks": 3_600_000_000,
+                },
+            ),
+            (
+                "incomplete explicit range",
+                {**range_track, "Path": "/Atmos/Suite/01-06 - Too Many.m4a"},
+            ),
+        ):
+            try:
+                strict_stereo.resolve(bad_track, provider.instance_id, provider.logger)
+            except MediaNotFoundError:
+                pass
+            else:
+                raise AssertionError(f"Unsafe scored match was accepted: {label}")
+        ambig_a = suite_dir / "07 - Ambiguous (Mix A).wav"
+        ambig_b = suite_dir / "07 - Ambiguous (Mix B).wav"
+        for ap in (ambig_a, ambig_b):
+            with wave.open(str(ap), "wb") as w:
+                w.setparams((2, 2, 44100, 0, "NONE", ""))
+                w.writeframes(pcm_a)
+        try:
+            strict_stereo.resolve(
+                {
+                    **track,
+                    "Path": "/Atmos/Suite/07 - Ambiguous.m4a",
+                    "RunTimeTicks": 30_000_000,
+                },
+                provider.instance_id,
+                provider.logger,
+            )
+        except MediaNotFoundError:
+            pass
+        else:
+            raise AssertionError("Ambiguous scored match was accepted")
+        ambig_a.unlink()
+        ambig_b.unlink()
         # Loudness measurement reuse and part-edit invalidation on multi-part tracks.
         await aa.set_audio_analysis(
             "track_range",
@@ -674,18 +807,6 @@ async def verify(storage, stack):
         assert (tagged_range.loudness, tagged_range.loudness_album) == (-12.0, -13.0)
         assert (await stored("track_range")).loudness_integrated == -12.0
         assert (await stored("track_range")).loudness_album == -13.0
-        # Incomplete range (01-06 where 06 is missing) fails in strict mode.
-        strict_stereo = replace(provider._stereo, fallback=False)
-        try:
-            strict_stereo.resolve(
-                {**range_track, "Path": "/Atmos/Suite/01-06 - Too Many.m4a"},
-                provider.instance_id,
-                provider.logger,
-            )
-        except MediaNotFoundError:
-            pass
-        else:
-            raise AssertionError("Incomplete track range was accepted")
         # Mismatched sample rate across parts fails cleanly.
         bad_part = suite_dir / "06 - Wrong Rate.wav"
         with wave.open(str(bad_part), "wb") as w:
@@ -775,7 +896,12 @@ async def verify(storage, stack):
                 assert await proc.wait() == 0
                 wp.unlink()
             short_sd = strict_stereo.resolve(
-                {**range_track, "Id": "track_short", "Path": "/Atmos/Short/01-02 - Suite.m4a"},
+                {
+                    **range_track,
+                    "Id": "track_short",
+                    "Path": "/Atmos/Short/01-02 - Suite.m4a",
+                    "RunTimeTicks": 10_000_000,
+                },
                 provider.instance_id,
                 provider.logger,
             )
