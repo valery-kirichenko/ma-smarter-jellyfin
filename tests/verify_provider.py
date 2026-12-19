@@ -992,22 +992,19 @@ async def verify(storage, stack):
             provider.instance_id,
             provider.logger,
         ).path == str(file_pair2)
-        assert provider._stereo.resolve(
-            {**track, "Path": "/Atmos/Deluxe/Album/01 - Title.m4a"},
-            provider.instance_id,
-            provider.logger,
-        ).path == str(file_deluxe)
-        # More specific pair failure does not silently fall through to a less specific parent pair.
-        parent_deluxe_file = target / "Deluxe" / "Album" / "01 - Missing.wav"
+        # Both pairs have an exact match. The more specific pair must win.
+        deluxe_track = {**track, "Path": "/Atmos/Deluxe/Album/01 - Title.m4a"}
+        parent_deluxe_file = target / "Deluxe" / "Album" / file_deluxe.name
         parent_deluxe_file.parent.mkdir(parents=True)
-        with wave.open(str(parent_deluxe_file), "wb") as w:
-            w.setparams((2, 2, 44100, 0, "NONE", ""))
-            w.writeframes(pcm1)
+        shutil.copyfile(file_deluxe, parent_deluxe_file)
+        assert provider._stereo.resolve(
+            deluxe_track, provider.instance_id, provider.logger
+        ).path == str(file_deluxe)
+        # Leave no scored candidates in the specific folder, only the parent's exact match.
+        file_deluxe.unlink()
         try:
             replace(provider._stereo, fallback=False).resolve(
-                {**track, "Path": "/Atmos/Deluxe/Album/01 - Missing.m4a"},
-                provider.instance_id,
-                provider.logger,
+                deluxe_track, provider.instance_id, provider.logger
             )
         except MediaNotFoundError:
             pass
