@@ -1,0 +1,61 @@
+{
+  "config_entries": {
+    "url": {
+      "label": "Сервер",
+      "description": "Адрес сервера Jellyfin, к которому необходимо подключиться."
+    },
+    "username": {
+      "description": "Имя пользователя для аутентификации на удалённом сервере. Например, «media»."
+    },
+    "auth_method": {
+      "label": "Способ входа",
+      "options": {
+        "password": "Имя пользователя и пароль",
+        "quick_connect": "Quick Connect"
+      }
+    },
+    "enable_substitutions": {
+      "label": "Использовать стереозамены",
+      "description": "Подбирать стереомастеры при подготовке воспроизведения. Исходные идентификаторы треков и избранное Jellyfin сохраняются."
+    },
+    "original_folder": {
+      "label": "Исходная папка в Jellyfin",
+      "description": "Укажите папку из сведений о медиафайле в Jellyfin, например /music/atmos. Не включайте исполнителя, альбом и трек."
+    },
+    "substitute_folder": {
+      "label": "Папка со стереозаменами в Home Assistant",
+      "description": "Укажите отдельную папку внутри /media. Относительный путь и имя файла должны совпадать, расширение может отличаться."
+    },
+    "eac3_only": {
+      "label": "Заменять только Dolby Digital Plus (E-AC-3)",
+      "description": "Отключите, чтобы подбирать замены для любых аудиокодеков в исходной папке."
+    },
+    "fallback_to_jellyfin": {
+      "label": "Воспроизводить оригинал, если замена недоступна",
+      "description": "Если отключено, отсутствие, некорректность или неоднозначность замены для подходящего трека вызовет ошибку воспроизведения."
+    }
+  },
+  "setup_flow": {
+    "auth_method": {
+      "title": "Выберите способ входа"
+    },
+    "quick_connect": {
+      "title": "Подключение к Jellyfin"
+    },
+    "quick_connect_approval": {
+      "title": "Разрешите Music Assistant",
+      "description": "Введите код {0} в Jellyfin Quick Connect, чтобы разрешить подключение."
+    }
+  },
+  "errors": {
+    "quick_connect_timeout": "Время ожидания подтверждения в Quick Connect истекло. Попробуйте снова.",
+    "quick_connect_disabled": "На этом сервере Jellyfin функция Quick Connect отключена.",
+    "server_timeout": "Сервер Jellyfin не ответил вовремя. Проверьте адрес и попробуйте снова."
+  },
+  "manifest": {
+    "description": "Воспроизведение подходящих стереомастеров с сохранением библиотеки, избранных треков и плейлистов Jellyfin."
+  },
+  "config_categories": {
+    "substitutions": "Замены при воспроизведении"
+  }
+}

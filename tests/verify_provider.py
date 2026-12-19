@@ -77,6 +77,7 @@ async def verify(storage, stack):
         ),
     )
     mass.translations = TranslationController(mass)
+    await mass.translations.setup(None)
     mass.cache = CacheController(mass)
     stack.push_async_callback(mass.cache.close)
     await mass.cache.setup(None)
@@ -165,6 +166,34 @@ async def verify(storage, stack):
         assert all(
             v["label"] and v["category_label"] == "Playback substitutions" for v in values.values()
         )
+    await mass.translations.ensure_locale_loaded("ru_RU")
+    assert (
+        mass.translations.get_translation(
+            "config_categories.substitutions", locale="ru_RU", owner=manifest.domain
+        )
+        == "Замены при воспроизведении"
+    )
+    assert (
+        mass.translations.get_translation(
+            "config_entries.enable_substitutions.label", locale="ru_RU", owner=manifest.domain
+        )
+        == "Использовать стереозамены"
+    )
+    assert (
+        mass.translations.get_translation(
+            "config_entries.password.label", locale="ru_RU", owner=manifest.domain
+        )
+        == "Пароль"
+    )
+    assert (
+        mass.translations.get_translation(
+            "setup_flow.quick_connect_approval.description",
+            locale="ru_RU",
+            owner=manifest.domain,
+            params=["123456"],
+        )
+        == "Введите код 123456 в Jellyfin Quick Connect, чтобы разрешить подключение."
+    )
     assert not valid_target("/media/../../etc") and not valid_target("/media")
     assert (
         relative_name(r"D:\Music\ATMOS\Artist\Song.m4a", r"D:\music\atmos").as_posix()
