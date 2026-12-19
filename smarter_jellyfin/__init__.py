@@ -35,7 +35,7 @@ from music_assistant.constants import (
     UNKNOWN_ARTIST,
     UNKNOWN_ARTIST_ID_MBID,
 )
-from music_assistant.controllers.cache import use_cache
+from music_assistant.controllers.cache import forget_cached, use_cache
 from music_assistant.helpers.playlists import playlist_block_move_steps
 from music_assistant.helpers.process import open_in_thread
 from music_assistant.models.music_provider import MusicProvider
@@ -296,6 +296,7 @@ class SmarterJellyfinProvider(MusicProvider):
     async def update_config(self, config: ProviderConfig, changed_keys: set[str]) -> None:
         """Invalidate cached library/search reads when selected libraries change."""
         if f"values/{CONF_LIBRARIES}" in changed_keys:
+            await forget_cached(self.search)
             await self.mass.cache.delete(None, category=0, provider=self.instance_id)
         await super().update_config(config, changed_keys)
 

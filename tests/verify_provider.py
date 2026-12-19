@@ -61,6 +61,14 @@ async def verify(storage, stack):
     folder = repo / "smarter_jellyfin"
     _, warnings = await read_manifest_file(folder / "manifest.json")
     assert not warnings, warnings
+    background_tasks: set[asyncio.Task] = set()
+
+    def _create_task(coro, *a, **kw):
+        task = asyncio.create_task(coro)
+        background_tasks.add(task)
+        task.add_done_callback(background_tasks.discard)
+        return task
+
     mass = SimpleNamespace(
         storage_path=storage,
         cache_path=storage,
@@ -69,7 +77,7 @@ async def verify(storage, stack):
         http_session=MagicMock(),
         http_session_no_ssl=MagicMock(),
         loop=asyncio.get_running_loop(),
-        create_task=lambda coro, *a, **kw: asyncio.create_task(coro),
+        create_task=_create_task,
         call_later=lambda *a, **kw: None,
         load_provider_config=AsyncMock(),
         logger=logging.getLogger(__name__),
@@ -168,6 +176,10 @@ async def verify(storage, stack):
     assert [opt.title for opt in lib_form_entries[0].options] == ["Music", "Atmos"]
 
     # Quick Connect + reconfigure preserves previously selected libraries and passes options.
+    async def _run_qc_external(coro, **kwargs):
+        coro.close()
+        return fake_auth_client
+
     qc_session = SimpleNamespace(
         mass=mass,
         context=SimpleNamespace(setup_data={}, values={"libraries": ["lib-music"]}),
@@ -178,15 +190,9 @@ async def verify(storage, stack):
                 {"libraries": ["lib-music", "lib-atmos"]},
             ]
         ),
-        external_until=AsyncMock(return_value=fake_auth_client),
+        external_until=AsyncMock(side_effect=_run_qc_external),
         finish=AsyncMock(),
     )
-
-    async def _run_qc_external(coro, **kwargs):
-        coro.close()
-        return fake_auth_client
-
-    qc_session.external_until = AsyncMock(side_effect=_run_qc_external)
     with patch.object(
         setup_flow, "initiate_quick_connect", AsyncMock(return_value=("secret", "123456"))
     ):
@@ -1278,6 +1284,8 @@ async def verify(storage, stack):
     track_calls.clear()
     empty_search = await provider.search("query", [MediaType.TRACK], limit=5)
     assert empty_search.tracks == [] and track_calls == []
+    if background_tasks:
+        await asyncio.gather(*list(background_tasks))
     print("Library selection, setup flow options, sync filtering and search scoping passed.")
 
 
