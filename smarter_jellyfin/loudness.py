@@ -72,6 +72,22 @@ def stereo_loudness(tags) -> tuple[float | None, float | None]:
     return read("TRACK"), read("ALBUM")
 
 
+def combine_loudness(parts: list[tuple[float | None, float]]) -> float | None:
+    """Return duration-weighted loudness in LUFS when every part has a valid tag."""
+    if not parts or any(loudness is None or duration <= 0 for loudness, duration in parts):
+        return None
+    total = sum(duration for _, duration in parts)
+    energy = sum(
+        duration * 10 ** (loudness / 10) for loudness, duration in parts if loudness is not None
+    )
+    if total <= 0 or energy <= 0:
+        return None
+    lufs = 10 * math.log10(energy / total)
+    if math.isfinite(lufs) and LOUDNESS_MEASUREMENT_MIN_LUFS < lufs <= 0:
+        return round(lufs, 2)
+    return None
+
+
 class MasterLoudness:
     """Serialize changes to the recording behind a provider's stable track ID."""
 
@@ -88,8 +104,13 @@ class MasterLoudness:
         source = "original"
         if stream.stream_type == StreamType.LOCAL_FILE:
             # Store a digest only. The file stat comes from the same open handle as its tags.
+            path_key = (
+                tuple((part.path, part.duration) for part in stream.path)
+                if isinstance(stream.path, list)
+                else stream.path
+            )
             identity = (
-                stream.path,
+                path_key,
                 stream.size,
                 stream.data,
                 stream.loudness,

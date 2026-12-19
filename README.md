@@ -44,13 +44,25 @@ Keep the stereo substitutes outside Jellyfin's scanned library paths so that eac
 /media/stereo/Artist/Album/01 - Title.flac
 ```
 
-The relative folder and filename stem must match exactly. A single two-channel FLAC, M4A, MP3, WAV, OGG, OPUS or AIFF file is eligible. A missing, ambiguous or unreadable match follows the fallback setting. Avoid symlinks.
+The relative folder must match. Inside that folder, Smarter Jellyfin resolves two-channel FLAC, M4A, MP3, WAV, OGG, OPUS or AIFF files in this order:
+
+1. An explicit entry in `stereo-map.json` (single relative path, or an ordered list of relative paths when one Atmos file combines multiple stereo tracks).
+2. Exact filename stem match (ignoring extension).
+3. Normalized filename stem match (ignoring case, punctuation/special symbols and leading zeroes on numbers).
+4. Leading track number match (ignoring leading zeroes), including a leading track-number range such as `01-03 - Suite.m4a` matching individual stereo files `01 - ...`, `02 - ...`, `03 - ...` in order.
+
+A missing, incomplete, ambiguous or unreadable match follows the fallback setting. Multi-part stereo matches must share the same audio format (codec, sample rate, bit depth and two channels) so Music Assistant can concatenate them gaplessly. Avoid symlinks.
 
 For exceptions, create `stereo-map.json` in the substitute folder. Use relative paths with forward slashes.
 
 ```json
 {
-  "Artist/Album/01 - Title.m4a": "Artist/Album/01 Title.flac"
+  "Artist/Album/01 - Title.m4a": "Artist/Album/01 Title.flac",
+  "Artist/Album/01-03 - Suite.m4a": [
+    "Artist/Album/01 - Part I.flac",
+    "Artist/Album/02 - Part II.flac",
+    "Artist/Album/03 - Part III.flac"
+  ]
 }
 ```
 

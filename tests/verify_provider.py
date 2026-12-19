@@ -106,9 +106,14 @@ async def verify(storage, stack):
     print("DEV SERVER discovered Smarter Jellyfin alongside the built-in Jellyfin provider.")
 
     from music_assistant.providers.smarter_jellyfin import setup_flow
-    from music_assistant.providers.smarter_jellyfin.loudness import stereo_loudness
+    from music_assistant.providers.smarter_jellyfin.loudness import (
+        combine_loudness,
+        stereo_loudness,
+    )
     from music_assistant.providers.smarter_jellyfin.substitutions import (
         StereoMaster,
+        leading_track_key,
+        normalize_stem,
         relative_name,
         valid_target,
     )
@@ -189,6 +194,33 @@ async def verify(storage, stack):
         {"REPLAYGAIN_TRACK_GAIN": ["-4 dB"], "TXXX:replaygain_track_gain": []}
     ) == (-14.0, None)
     assert stereo_loudness({"REPLAYGAIN_TRACK_GAIN": ["nan dB"]}) == (None, None)
+    assert combine_loudness([(-12.0, 10.0), (-12.0, 20.0)]) == -12.0
+    assert combine_loudness([(-12.0, 10.0), (None, 20.0)]) is None
+    assert normalize_stem("01 - Don't Stop (Remixed + Remastered)") == (
+        "1",
+        "dont",
+        "stop",
+        "remixed",
+        "remastered",
+    )
+    assert normalize_stem("1. Dont Stop [Remixed & Remastered]") == normalize_stem(
+        "01 - Don't Stop (Remixed + Remastered)"
+    )
+    assert normalize_stem("01 - 2 Fast") != normalize_stem("12 - Fast")
+    assert leading_track_key("01-03 - Part One, Part Two, Part Three (Remastered)") == (
+        "range",
+        1,
+        3,
+    )
+    assert leading_track_key("1-3. Suite") == ("range", 1, 3)
+    assert leading_track_key("01\u201303 Suite") == ("range", 1, 3)
+    assert leading_track_key("01 - Title") == ("track", 1)
+    assert leading_track_key("1. Title") == ("track", 1)
+    assert leading_track_key("01 - 99 Balloons") == ("track", 1)
+    assert leading_track_key("01 - 1999") == ("track", 1)
+    assert leading_track_key("1-03 - Disc One Track Three") == ("disc_track", 1, 3)
+    assert leading_track_key("2-01 - Disc Two Track One") == ("disc_track", 2, 1)
+    assert leading_track_key("Intro") is None
     print("Provider manifest, configuration, labels, sign-in flow and folder boundaries passed.")
 
     track = {
@@ -573,6 +605,162 @@ async def verify(storage, stack):
         overrides.write_text(json.dumps({"Album/01 - Title.m4a": "Album/Alternate.wav"}))
         assert (await stream()).path == str(renamed)
         overrides.unlink()
+        # Verify Step 2 (normalized stem), Step 3 (leading track number & range), and list map.
+        suite_dir = target / "Suite"
+        suite_dir.mkdir()
+        pcm_a = b"\x01\x02\x03\x04" * 22050
+        pcm_b = b"\x05\x06\x07\x08" * 22050
+        pcm_c = b"\x09\x0a\x0b\x0c" * 22050
+        part_files: list[Path] = []
+        for fname, frames in (
+            ("01 - Alpha (Remixed + Remastered).wav", pcm_a),
+            ("02 - Beta (Remixed + Remastered).wav", pcm_b),
+            ("03 - Gamma (Remixed + Remastered).wav", pcm_c),
+            ("4. Delta - Remixed & Remastered!.wav", pcm_a),
+            ("05 - Stereo Only Title.wav", pcm_b),
+        ):
+            p = suite_dir / fname
+            with wave.open(str(p), "wb") as w:
+                w.setparams((2, 2, 44100, 0, "NONE", ""))
+                w.writeframes(frames)
+            part_files.append(p)
+        # Step 2: punctuation + leading zero differences match without stereo-map.json.
+        step2_track = {
+            **track,
+            "Id": "track_step2",
+            "Path": "/Atmos/Suite/04 - Delta (Remixed + Remastered).m4a",
+        }
+        step2_sd = provider._stereo.resolve(step2_track, provider.instance_id, provider.logger)
+        assert step2_sd is not None and step2_sd.path == str(part_files[3])
+        # Step 3 (single): leading track number matches despite different title and zero padding.
+        step3_single = {
+            **track,
+            "Id": "track_step3_single",
+            "Path": "/Atmos/Suite/5 - Atmos Title.m4a",
+        }
+        step3_sd = provider._stereo.resolve(step3_single, provider.instance_id, provider.logger)
+        assert step3_sd is not None and step3_sd.path == str(part_files[4])
+        # Step 3 (range): 01-03 combined Atmos file matches individual stereo files 01, 02, 03.
+        range_track = {
+            **track,
+            "Id": "track_range",
+            "Path": "/Atmos/Suite/01-03 - Alpha, Beta, Gamma (Remixed + Remastered).m4a",
+        }
+        client._session.get_json = AsyncMock(return_value=range_track)
+        range_sd = await provider.get_stream_details("track_range", MediaType.TRACK)
+        assert isinstance(range_sd.path, list) and [p.path for p in range_sd.path] == [
+            str(part_files[0]),
+            str(part_files[1]),
+            str(part_files[2]),
+        ]
+        assert round(range_sd.duration, 3) == 1.5 and range_sd.loudness is None
+        # Loudness measurement reuse and part-edit invalidation on multi-part tracks.
+        await aa.set_audio_analysis(
+            "track_range",
+            provider.instance_id,
+            LOUDNESS_ANALYSIS_DOMAIN,
+            AudioAnalysisData(loudness_integrated=-11.5),
+        )
+        await provider.get_stream_details("track_range", MediaType.TRACK)
+        assert (await stored("track_range")).loudness_integrated == -11.5
+        for p in part_files[:3]:
+            wt = WAVE(p)
+            wt.add_tags()
+            wt.tags.add(TXXX(encoding=3, desc="REPLAYGAIN_TRACK_GAIN", text="-6.0 dB"))
+            wt.tags.add(TXXX(encoding=3, desc="REPLAYGAIN_ALBUM_GAIN", text="-5.0 dB"))
+            wt.save()
+        tagged_range = await provider.get_stream_details("track_range", MediaType.TRACK)
+        assert (tagged_range.loudness, tagged_range.loudness_album) == (-12.0, -13.0)
+        assert (await stored("track_range")).loudness_integrated == -12.0
+        assert (await stored("track_range")).loudness_album == -13.0
+        # Incomplete range (01-06 where 06 is missing) fails in strict mode.
+        strict_stereo = replace(provider._stereo, fallback=False)
+        try:
+            strict_stereo.resolve(
+                {**range_track, "Path": "/Atmos/Suite/01-06 - Too Many.m4a"},
+                provider.instance_id,
+                provider.logger,
+            )
+        except MediaNotFoundError:
+            pass
+        else:
+            raise AssertionError("Incomplete track range was accepted")
+        # Mismatched sample rate across parts fails cleanly.
+        bad_part = suite_dir / "06 - Wrong Rate.wav"
+        with wave.open(str(bad_part), "wb") as w:
+            w.setparams((2, 2, 48000, 0, "NONE", ""))
+            w.writeframes(bytes(48000 * 4))
+        overrides.write_text(
+            json.dumps(
+                {
+                    "Suite/custom.m4a": [
+                        "Suite/01 - Alpha (Remixed + Remastered).wav",
+                        "Suite/06 - Wrong Rate.wav",
+                    ]
+                }
+            )
+        )
+        try:
+            strict_stereo.resolve(
+                {**range_track, "Path": "/Atmos/Suite/custom.m4a"},
+                provider.instance_id,
+                provider.logger,
+            )
+        except MediaNotFoundError:
+            pass
+        else:
+            raise AssertionError("Mismatched part sample rates were accepted")
+        # Explicit list override in stereo-map.json works in custom order.
+        overrides.write_text(
+            json.dumps(
+                {
+                    "Suite/custom.m4a": [
+                        "Suite/02 - Beta (Remixed + Remastered).wav",
+                        "Suite/01 - Alpha (Remixed + Remastered).wav",
+                    ]
+                }
+            )
+        )
+        custom_sd = strict_stereo.resolve(
+            {**range_track, "Path": "/Atmos/Suite/custom.m4a"},
+            provider.instance_id,
+            provider.logger,
+        )
+        assert isinstance(custom_sd.path, list) and [p.path for p in custom_sd.path] == [
+            str(part_files[1]),
+            str(part_files[0]),
+        ]
+        overrides.unlink()
+        if ffmpeg:
+            # Verify real ffmpeg multi-part concat & seek through MA's get_media_stream.
+            flac_parts: list[Path] = []
+            for p in part_files[:3]:
+                fp = p.with_suffix(".flac")
+                proc = await asyncio.create_subprocess_exec(
+                    ffmpeg, "-loglevel", "error", "-i", str(p), "-c:a", "flac", str(fp)
+                )
+                assert await proc.wait() == 0
+                p.unlink()
+                flac_parts.append(fp)
+            flac_range_sd = await provider.get_stream_details("track_range", MediaType.TRACK)
+            assert isinstance(flac_range_sd.path, list) and len(flac_range_sd.path) == 3
+            concat_pcm = b"".join(
+                [chunk async for chunk in streams_audio.get_media_stream(flac_range_sd, pcm_fmt)]
+            )
+            assert concat_pcm == pcm_a + pcm_b + pcm_c
+            seek_pcm = b"".join(
+                [
+                    chunk
+                    async for chunk in streams_audio.get_media_stream(
+                        flac_range_sd, pcm_fmt, seek_position=1
+                    )
+                ]
+            )
+            assert seek_pcm == pcm_c
+            for fp in flac_parts:
+                fp.unlink()
+        client._session.get_json = AsyncMock(return_value=track)
+        print("Normalized stem, track-number range and multi-part playback checks passed.")
         provider._stereo = replace(provider._stereo, fallback=False)
         try:
             await stream()
