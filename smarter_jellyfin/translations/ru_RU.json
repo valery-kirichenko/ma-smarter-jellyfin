@@ -14,6 +14,10 @@
         "quick_connect": "Quick Connect"
       }
     },
+    "libraries": {
+      "label": "Музыкальные библиотеки",
+      "description": "Выберите музыкальные библиотеки Jellyfin для добавления в Music Assistant. Оставьте пустым, чтобы включить все музыкальные библиотеки."
+    },
     "enable_substitutions": {
       "label": "Использовать стереозамены",
       "description": "Подбирать стереомастеры при подготовке воспроизведения. Исходные идентификаторы треков и избранное Jellyfin сохраняются."
@@ -45,9 +49,14 @@
     "quick_connect_approval": {
       "title": "Разрешите Music Assistant",
       "description": "Введите код {0} в Jellyfin Quick Connect, чтобы разрешить подключение."
+    },
+    "libraries": {
+      "title": "Выберите музыкальные библиотеки",
+      "description": "Выберите музыкальные библиотеки Jellyfin для добавления в Music Assistant. Оставьте пустым, чтобы включить все музыкальные библиотеки."
     }
   },
   "errors": {
+    "invalid_auth": "Неверное имя пользователя или пароль. Проверьте учётные данные Jellyfin и попробуйте снова.",
     "quick_connect_timeout": "Время ожидания подтверждения в Quick Connect истекло. Попробуйте снова.",
     "quick_connect_disabled": "На этом сервере Jellyfin функция Quick Connect отключена.",
     "server_timeout": "Сервер Jellyfin не ответил вовремя. Проверьте адрес и попробуйте снова."

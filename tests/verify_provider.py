@@ -11,8 +11,9 @@ from contextlib import AsyncExitStack
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
+from aiohttp import ClientError
 from music_assistant.constants import CONF_VALUE_DISABLED
 from music_assistant.controllers.cache import CacheController
 from music_assistant.controllers.community_catalog.loader import ProviderLoader
@@ -63,8 +64,14 @@ async def verify(storage, stack):
     mass = SimpleNamespace(
         storage_path=storage,
         cache_path=storage,
+        server_id="test-server",
+        version="2.11.1",
+        http_session=MagicMock(),
+        http_session_no_ssl=MagicMock(),
         loop=asyncio.get_running_loop(),
         create_task=lambda coro, *a, **kw: asyncio.create_task(coro),
+        call_later=lambda *a, **kw: None,
+        load_provider_config=AsyncMock(),
         logger=logging.getLogger(__name__),
         get_providers=lambda kind: [
             SimpleNamespace(domain=LOUDNESS_ANALYSIS_DOMAIN, available=True),
@@ -122,9 +129,78 @@ async def verify(storage, stack):
         valid_target,
     )
 
+    sample_folders = {
+        "Items": [
+            {"Id": "lib-music", "Name": "Music", "CollectionType": "music"},
+            {"Id": "lib-atmos", "Name": "Atmos", "CollectionType": "music"},
+            {"Id": "lib-movies", "Name": "Movies", "CollectionType": "movies"},
+            {"Id": "lib-playlists", "Name": "Playlists", "CollectionType": "playlists"},
+        ]
+    }
+    fake_auth_client = SimpleNamespace(
+        _access_token="qc-token",
+        _user_id="qc-user",
+        get_media_folders=AsyncMock(return_value=sample_folders),
+    )
     session = SimpleNamespace(
         mass=mass,
-        context=SimpleNamespace(setup_data={}),
+        context=SimpleNamespace(setup_data={}, values={}),
+        form=AsyncMock(
+            side_effect=[
+                {"auth_method": "password"},
+                {"url": "https://test.invalid", "username": "example", "password": "dummy"},
+                {"libraries": ["lib-atmos"]},
+            ]
+        ),
+        finish=AsyncMock(),
+    )
+    with patch.object(
+        setup_flow, "authenticate_by_name", AsyncMock(return_value=fake_auth_client)
+    ) as mock_auth:
+        await setup_flow.run_setup(session)
+        assert mock_auth.await_args.args[0].device_id == source.password_device_id(
+            mass.server_id, "example"
+        )
+    assert session.finish.await_args.args[0]["username"] == "example"
+    assert session.finish.await_args.kwargs["options"] == {"libraries": ["lib-atmos"]}
+    lib_form_entries = session.form.await_args_list[2].args[0]
+    assert [opt.value for opt in lib_form_entries[0].options] == ["lib-music", "lib-atmos"]
+    assert [opt.title for opt in lib_form_entries[0].options] == ["Music", "Atmos"]
+
+    # Quick Connect + reconfigure preserves previously selected libraries and passes options.
+    qc_session = SimpleNamespace(
+        mass=mass,
+        context=SimpleNamespace(setup_data={}, values={"libraries": ["lib-music"]}),
+        form=AsyncMock(
+            side_effect=[
+                {"auth_method": "quick_connect"},
+                {"url": "https://test.invalid"},
+                {"libraries": ["lib-music", "lib-atmos"]},
+            ]
+        ),
+        external_until=AsyncMock(return_value=fake_auth_client),
+        finish=AsyncMock(),
+    )
+
+    async def _run_qc_external(coro, **kwargs):
+        coro.close()
+        return fake_auth_client
+
+    qc_session.external_until = AsyncMock(side_effect=_run_qc_external)
+    with patch.object(
+        setup_flow, "initiate_quick_connect", AsyncMock(return_value=("secret", "123456"))
+    ):
+        await setup_flow.run_setup(qc_session)
+    assert qc_session.form.await_args_list[2].args[0][0].value == ["lib-music"]
+    assert qc_session.finish.await_args.kwargs["options"] == {
+        "libraries": ["lib-music", "lib-atmos"]
+    }
+
+    # Skip library picker cleanly when the account has no music libraries.
+    empty_client = SimpleNamespace(get_media_folders=AsyncMock(return_value={"Items": []}))
+    empty_session = SimpleNamespace(
+        mass=mass,
+        context=SimpleNamespace(setup_data={}, values={}),
         form=AsyncMock(
             side_effect=[
                 {"auth_method": "password"},
@@ -133,8 +209,10 @@ async def verify(storage, stack):
         ),
         finish=AsyncMock(),
     )
-    await setup_flow.run_setup(session)
-    assert session.finish.await_args.args[0]["username"] == "example"
+    with patch.object(setup_flow, "authenticate_by_name", AsyncMock(return_value=empty_client)):
+        await setup_flow.run_setup(empty_session)
+    assert empty_session.finish.await_args.kwargs["options"] is None
+
     raw = {
         "type": "music",
         "domain": manifest.domain,
@@ -149,12 +227,18 @@ async def verify(storage, stack):
         provider if key == provider.instance_id else None
     )
     entries = await provider.get_config_entries()
-    assert len(entries) == 5 and all(e.requires_reload for e in entries)
+    assert len(entries) == 6 and all(e.requires_reload for e in entries)
+    assert entries[0].key == source.CONF_LIBRARIES and entries[0].multi_value
+    assert entries[0].options == []
     default = ProviderConfig.parse(entries, raw)
     default.validate()
+    assert default.get_value(source.CONF_LIBRARIES) == []
     assert not StereoMaster.from_config(default).prefix
     assert default.get_value("substitute_folder") == "/media/stereo"
+    assert source.valid_libraries(["lib-music"]) and source.valid_libraries([])
+    assert not source.valid_libraries([""]) and not source.valid_libraries("lib-music")
     raw["values"] = {
+        "libraries": ["lib-atmos"],
         "enable_substitutions": True,
         "original_folder": "/Atmos",
         "substitute_folder": "/media/stereo",
@@ -163,8 +247,12 @@ async def verify(storage, stack):
     provider.config.validate()
     with TRANSLATION_RESOLVER.set(mass.translations.get_translation):
         values = provider.config.to_dict()["values"]
+        assert values["libraries"]["label"] == "Music libraries"
+        assert values["libraries"]["category_label"] == "General"
         assert all(
-            v["label"] and v["category_label"] == "Playback substitutions" for v in values.values()
+            v["label"] and v["category_label"] == "Playback substitutions"
+            for key, v in values.items()
+            if key != "libraries"
         )
     await mass.translations.ensure_locale_loaded("ru_RU")
     assert (
@@ -172,6 +260,18 @@ async def verify(storage, stack):
             "config_categories.substitutions", locale="ru_RU", owner=manifest.domain
         )
         == "Замены при воспроизведении"
+    )
+    assert (
+        mass.translations.get_translation(
+            "config_entries.libraries.label", locale="ru_RU", owner=manifest.domain
+        )
+        == "Музыкальные библиотеки"
+    )
+    assert (
+        mass.translations.get_translation(
+            "setup_flow.libraries.title", locale="ru_RU", owner=manifest.domain
+        )
+        == "Выберите музыкальные библиотеки"
     )
     assert (
         mass.translations.get_translation(
@@ -970,6 +1070,215 @@ async def verify(storage, stack):
             "https://test.invalid/Users/existing/FavoriteItems/track001",
         )
     print("Playback, overrides, original item ID, favorite targets and fallback checks passed.")
+
+    # Verify library selection: live options, sync filtering, search scoping, and cache clearing.
+    class _FakeQuery:
+        def __init__(self, items_by_parent, calls, *, parent_id=None, search_term=None, limit=None):
+            self._items_by_parent = items_by_parent
+            self._calls = calls
+            self._parent_id = parent_id
+            self._search_term = search_term
+            self._limit = limit
+
+        def _clone(self, **updates):
+            return _FakeQuery(
+                self._items_by_parent,
+                self._calls,
+                parent_id=updates.get("parent_id", self._parent_id),
+                search_term=updates.get("search_term", self._search_term),
+                limit=updates.get("limit", self._limit),
+            )
+
+        def parent(self, parent_id):
+            return self._clone(parent_id=parent_id)
+
+        def search_term(self, term):
+            return self._clone(search_term=term)
+
+        def enable_userdata(self):
+            return self
+
+        def fields(self, *args):
+            return self
+
+        def limit(self, limit):
+            return self._clone(limit=limit)
+
+        async def request(self):
+            self._calls.append((self._parent_id, self._search_term, self._limit))
+            items = list(self._items_by_parent.get(self._parent_id, []))
+            if self._limit is not None:
+                items = items[: self._limit]
+            return {"Items": items}
+
+        async def stream(self, page_size=100):
+            self._calls.append((self._parent_id, None, page_size))
+            for entry in self._items_by_parent.get(self._parent_id, []):
+                yield entry
+
+    def _lib_track(track_id, name):
+        return {**track, "Id": track_id, "Name": name}
+
+    def _lib_album(album_id, name):
+        return {
+            "Id": album_id,
+            "Name": name,
+            "ImageTags": {},
+            "ArtistItems": [{"Id": "a", "Name": "Artist"}],
+            "ProviderIds": {},
+            "UserData": {"IsFavorite": False},
+        }
+
+    def _lib_artist(artist_id, name):
+        return {
+            "Id": artist_id,
+            "Name": name,
+            "ImageTags": {},
+            "ProviderIds": {},
+            "UserData": {"IsFavorite": False},
+        }
+
+    artist_calls: list[tuple] = []
+    album_calls: list[tuple] = []
+    track_calls: list[tuple] = []
+    lib_client = SimpleNamespace(
+        _session=client._session,
+        _session_config=config,
+        _access_token="example",
+        _user_id="existing",
+        base_url="https://test.invalid",
+        get_media_folders=AsyncMock(
+            return_value={
+                "Items": [
+                    {"Id": "lib-1", "Name": "Music", "CollectionType": "music"},
+                    {"Id": "lib-2", "Name": "Music", "CollectionType": "music"},
+                    {"Id": "lib-3", "Name": "Atmos", "CollectionType": "music"},
+                    {"Id": "lib-movies", "Name": "Movies", "CollectionType": "movies"},
+                ]
+            }
+        ),
+        artists=_FakeQuery(
+            {
+                None: [_lib_artist("ar-all", "All Artist")],
+                "lib-1": [_lib_artist("ar-1", "Alpha Artist"), _lib_artist("ar-shared", "Shared")],
+                "lib-2": [_lib_artist("ar-2", "Beta Artist")],
+                "lib-3": [_lib_artist("ar-shared", "Shared"), _lib_artist("ar-3", "Gamma Artist")],
+            },
+            artist_calls,
+        ),
+        albums=_FakeQuery(
+            {
+                None: [_lib_album("al-all", "All Album")],
+                "lib-1": [_lib_album("al-1", "Alpha Album")],
+                "lib-2": [_lib_album("al-2", "Beta Album")],
+                "lib-3": [_lib_album("al-3", "Gamma Album")],
+            },
+            album_calls,
+        ),
+        tracks=_FakeQuery(
+            {
+                None: [_lib_track("tr-all", "All Track")],
+                "lib-1": [_lib_track("tr-1", "Alpha"), _lib_track("tr-shared", "Shared")],
+                "lib-2": [_lib_track("tr-2", "Beta")],
+                "lib-3": [_lib_track("tr-shared", "Shared"), _lib_track("tr-3", "Gamma")],
+            },
+            track_calls,
+        ),
+    )
+    provider._client = lib_client
+
+    # Live config entries disambiguate duplicate names and mark stale stored IDs disabled.
+    provider.config = ProviderConfig.parse(
+        entries, {**raw, "values": {**raw["values"], "libraries": ["lib-1", "stale-id"]}}
+    )
+    live_entries = await provider.get_config_entries()
+    live_options = live_entries[0].options
+    assert [(o.value, o.title, o.disabled) for o in live_options] == [
+        ("lib-1", "Music (lib-1)", False),
+        ("lib-2", "Music (lib-2)", False),
+        ("lib-3", "Atmos", False),
+        ("stale-id", "stale-id", True),
+    ]
+    # Network error while opening settings falls back to cached libraries.
+    lib_client.get_media_folders.side_effect = ClientError("offline")
+    fallback_entries = await provider.get_config_entries()
+    assert [o.value for o in fallback_entries[0].options] == ["lib-1", "lib-2", "lib-3", "stale-id"]
+    lib_client.get_media_folders.side_effect = None
+
+    # Empty libraries selection includes all music libraries and keeps search unfiltered.
+    provider.config = ProviderConfig.parse(
+        live_entries, {**raw, "values": {**raw["values"], "libraries": []}}
+    )
+    assert [a.item_id async for a in provider.get_library_artists()] == [
+        "ar-1",
+        "ar-shared",
+        "ar-2",
+        "ar-shared",
+        "ar-3",
+    ]
+    assert [a.item_id async for a in provider.get_library_albums()] == ["al-1", "al-2", "al-3"]
+    assert [t.item_id async for t in provider.get_library_tracks()] == [
+        "tr-1",
+        "tr-shared",
+        "tr-2",
+        "tr-shared",
+        "tr-3",
+    ]
+    track_calls.clear()
+    unfiltered_search = await provider.search(
+        "query", [MediaType.ARTIST, MediaType.ALBUM, MediaType.TRACK], limit=5
+    )
+    assert [t.item_id for t in unfiltered_search.tracks] == ["tr-all"]
+    assert track_calls == [(None, "query", 5)]
+
+    # Updating selected libraries invalidates category 0 search cache without wiping category 1.
+    await mass.cache.set("source-marker", "keep", provider=provider.instance_id, category=1)
+    selected_cfg = ProviderConfig.parse(
+        live_entries, {**raw, "values": {**raw["values"], "libraries": ["lib-1", "lib-3"]}}
+    )
+    await provider.update_config(selected_cfg, {f"values/{source.CONF_LIBRARIES}"})
+    assert (
+        await mass.cache.get("source-marker", provider=provider.instance_id, category=1) == "keep"
+    )
+    assert [a.item_id async for a in provider.get_library_albums()] == ["al-1", "al-3"]
+    assert [t.item_id async for t in provider.get_library_tracks()] == [
+        "tr-1",
+        "tr-shared",
+        "tr-shared",
+        "tr-3",
+    ]
+    track_calls.clear()
+    scoped_search = await provider.search(
+        "query", [MediaType.ARTIST, MediaType.ALBUM, MediaType.TRACK], limit=5
+    )
+    assert [a.item_id for a in scoped_search.artists] == ["ar-1", "ar-shared", "ar-3"]
+    assert [a.item_id for a in scoped_search.albums] == ["al-1", "al-3"]
+    assert [t.item_id for t in scoped_search.tracks] == ["tr-1", "tr-shared", "tr-3"]
+    assert track_calls == [("lib-1", "query", 5), ("lib-3", "query", 5)]
+    limited_search = await provider.search("query", [MediaType.TRACK], limit=2)
+    assert [t.item_id for t in limited_search.tracks] == ["tr-1", "tr-shared"]
+
+    # Selecting only a single library issues one parent-scoped search call.
+    single_cfg = ProviderConfig.parse(
+        live_entries, {**raw, "values": {**raw["values"], "libraries": ["lib-3"]}}
+    )
+    await provider.update_config(single_cfg, {f"values/{source.CONF_LIBRARIES}"})
+    track_calls.clear()
+    single_search = await provider.search("query", [MediaType.TRACK], limit=5)
+    assert [t.item_id for t in single_search.tracks] == ["tr-shared", "tr-3"]
+    assert track_calls == [("lib-3", "query", 5)]
+
+    # Unknown library IDs yield empty results rather than falling back to all libraries.
+    missing_cfg = ProviderConfig.parse(
+        entries, {**raw, "values": {**raw["values"], "libraries": ["does-not-exist"]}}
+    )
+    await provider.update_config(missing_cfg, {f"values/{source.CONF_LIBRARIES}"})
+    assert [a.item_id async for a in provider.get_library_albums()] == []
+    assert [t.item_id async for t in provider.get_library_tracks()] == []
+    track_calls.clear()
+    empty_search = await provider.search("query", [MediaType.TRACK], limit=5)
+    assert empty_search.tracks == [] and track_calls == []
+    print("Library selection, setup flow options, sync filtering and search scoping passed.")
 
 
 if __name__ == "__main__":

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import socket
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import aiohttp
+from aiojellyfin import MediaLibrary as JellyMediaLibrary
+from aiojellyfin import authenticate_by_name
 from aiojellyfin.session import SessionConfiguration
 from music_assistant.constants import CONF_PASSWORD, CONF_USERNAME, CONF_VERIFY_SSL
 from music_assistant.models.setup_flow import SetupFlowError, StepExpiredError
@@ -21,14 +24,21 @@ from . import (
     AUTH_METHOD_QUICK_CONNECT,
     CONF_ACCESS_TOKEN,
     CONF_DEVICE_ID,
+    CONF_LIBRARIES,
     CONF_URL,
     CONF_USER_ID,
     authenticate_with_quick_connect,
+    extract_music_libraries,
     initiate_quick_connect,
+    libraries_entry,
+    library_config_options,
+    password_device_id,
 )
 from .const import USER_APP_NAME
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from music_assistant.models.setup_flow import SetupSession
 
 _ENTRIES = (
@@ -47,7 +57,7 @@ _QUICK_CONNECT_TIMEOUT = 600
 
 
 async def run_setup(session: SetupSession) -> None:
-    """Run the setup flow: collect the connection details and create the provider."""
+    """Run the setup flow: collect the connection details, pick libraries, and create provider."""
     method = (
         await session.form(
             [
@@ -73,14 +83,48 @@ async def run_setup(session: SetupSession) -> None:
     setup_data: dict[str, ConfigValueType] = dict(session.context.setup_data)
     setup_data[CONF_ACCESS_TOKEN] = None
     setup_data[CONF_USER_ID] = None
+    selected_libraries: list[str] | None = None
     while True:
         entries = [
             replace(entry, value=setup_data.get(entry.key, entry.value)) for entry in _ENTRIES
         ]
-        submitted = await session.form(entries, step_id="user", errors=errors, last_step=True)
+        submitted = await session.form(entries, step_id="user", errors=errors)
         setup_data.update(submitted)
+        verify_ssl = bool(setup_data.get(CONF_VERIFY_SSL, True))
+        http_session = session.mass.http_session if verify_ssl else session.mass.http_session_no_ssl
+        username = str(setup_data.get(CONF_USERNAME) or "")
+        device_id = str(
+            setup_data.get(CONF_DEVICE_ID) or password_device_id(session.mass.server_id, username)
+        )
+        session_config = SessionConfiguration(
+            session=http_session,
+            url=str(setup_data[CONF_URL]),
+            verify_ssl=verify_ssl,
+            app_name=USER_APP_NAME,
+            app_version=session.mass.version,
+            device_name=socket.gethostname(),
+            device_id=device_id,
+        )
         try:
-            await session.finish(setup_data)
+            client = await authenticate_by_name(
+                session_config, username, str(setup_data.get(CONF_PASSWORD) or "")
+            )
+            music_libraries = extract_music_libraries(await client.get_media_folders())
+        except aiohttp.ClientResponseError as err:
+            errors = {"base": "invalid_auth" if err.status in (401, 403) else str(err)}
+            continue
+        except TimeoutError:
+            errors = {"base": "server_timeout"}
+            continue
+        except (aiohttp.ClientError, KeyError) as err:
+            errors = {"base": str(err)}
+            continue
+        selected_libraries = await _collect_libraries(
+            session, music_libraries, previous=selected_libraries
+        )
+        options = {CONF_LIBRARIES: selected_libraries} if selected_libraries is not None else None
+        try:
+            await session.finish(setup_data, options=options)
             return
         except SetupFlowError as err:
             errors = {"base": err}
@@ -92,6 +136,7 @@ async def _run_quick_connect(session: SetupSession) -> None:
     setup_data: dict[str, ConfigValueType] = dict(session.context.setup_data)
     setup_data[CONF_USERNAME] = None
     setup_data[CONF_PASSWORD] = None
+    selected_libraries: list[str] | None = None
     while True:
         entries = [
             replace(entry, value=setup_data.get(entry.key, entry.value))
@@ -122,6 +167,7 @@ async def _run_quick_connect(session: SetupSession) -> None:
                 translation_params=[code],
                 copy_text=code,
             )
+            music_libraries = extract_music_libraries(await client.get_media_folders())
         except StepExpiredError:
             errors = {"base": "quick_connect_timeout"}
             continue
@@ -142,8 +188,45 @@ async def _run_quick_connect(session: SetupSession) -> None:
                 CONF_DEVICE_ID: str(device_id),
             }
         )
+        selected_libraries = await _collect_libraries(
+            session, music_libraries, previous=selected_libraries
+        )
+        options = {CONF_LIBRARIES: selected_libraries} if selected_libraries is not None else None
         try:
-            await session.finish(setup_data)
+            await session.finish(setup_data, options=options)
             return
         except SetupFlowError as err:
             errors = {"base": err}
+
+
+async def _collect_libraries(
+    session: SetupSession,
+    music_libraries: Sequence[JellyMediaLibrary],
+    *,
+    previous: list[str] | None = None,
+) -> list[str] | None:
+    """Let the user choose which Jellyfin music libraries to include, or skip if none exist."""
+    if not music_libraries:
+        return None
+    if previous is not None:
+        prefilled = list(previous)
+    else:
+        existing_values = getattr(session.context, "values", None) or {}
+        raw_existing = existing_values.get(CONF_LIBRARIES)
+        prefilled = (
+            [item.strip() for item in raw_existing if isinstance(item, str) and item.strip()]
+            if isinstance(raw_existing, list)
+            else []
+        )
+    options = library_config_options(music_libraries, prefilled)
+    submitted = await session.form(
+        [libraries_entry(options, value=prefilled)],
+        step_id="libraries",
+        last_step=True,
+    )
+    raw = submitted.get(CONF_LIBRARIES)
+    if not isinstance(raw, list):
+        return []
+    return list(
+        dict.fromkeys(item.strip() for item in raw if isinstance(item, str) and item.strip())
+    )

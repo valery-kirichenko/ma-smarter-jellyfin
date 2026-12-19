@@ -23,6 +23,10 @@
         "quick_connect": "Quick Connect"
       }
     },
+    "libraries": {
+      "label": "Music libraries",
+      "description": "Select which Jellyfin music libraries to include in Music Assistant. Leave empty to include all music libraries."
+    },
     "enable_substitutions": {
       "label": "Use stereo substitutes",
       "description": "Look up stereo masters when resolving playback. Original Jellyfin track IDs and favorites are preserved."
@@ -54,9 +58,14 @@
     "quick_connect_approval": {
       "title": "Approve Music Assistant",
       "description": "Enter code {0} in Jellyfin Quick Connect to approve this connection."
+    },
+    "libraries": {
+      "title": "Choose music libraries",
+      "description": "Select which Jellyfin music libraries to add to Music Assistant. Leave empty to include all music libraries."
     }
   },
   "errors": {
+    "invalid_auth": "Invalid username or password. Check your Jellyfin credentials and try again.",
     "quick_connect_timeout": "Quick Connect approval timed out. Try again.",
     "quick_connect_disabled": "Quick Connect is disabled on this Jellyfin server.",
     "server_timeout": "The Jellyfin server did not answer in time. Check the address and try again."

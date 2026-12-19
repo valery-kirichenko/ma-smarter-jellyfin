@@ -27,6 +27,7 @@ Smarter Jellyfin is a standalone Music Assistant community provider (`domain: sm
 ### Identity & Substitution Boundary
 - Never alter Jellyfin item IDs, favorites targets, or playlist memberships. Substitution happens only when building `StreamDetails` in `get_stream_details()`.
 - Keep `smarter_jellyfin` isolated from the built-in `jellyfin` provider so both can load side by side without symbol collisions.
+- Library selection (`CONF_LIBRARIES = "libraries"`) filters `get_library_artists`, `get_library_albums`, `get_library_tracks`, and `search` (`artist`/`album`/`track`) to the chosen Jellyfin music library IDs. An empty list means all accessible music libraries (preserving backward compatibility); a non-empty list with no matching Jellyfin libraries must return empty rather than silently importing everything. `get_config_entries()` runs before `handle_async_init()` during load, so it must return `options=[]` when `self._client` is not yet initialized and populate live options (with cached fallback + disabled entries for stale stored IDs) once connected.
 
 ### File Matching & Multi-Part Playback (`substitutions.py`)
 - Resolution order inside the matching relative folder:

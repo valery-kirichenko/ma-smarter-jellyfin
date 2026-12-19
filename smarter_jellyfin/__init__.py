@@ -9,10 +9,10 @@ import re
 import socket
 from asyncio import TaskGroup
 from collections import Counter
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from functools import cached_property
 from itertools import batched
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 
 from aiohttp import ClientError, ClientResponseError
@@ -39,7 +39,17 @@ from music_assistant.controllers.cache import use_cache
 from music_assistant.helpers.playlists import playlist_block_move_steps
 from music_assistant.helpers.process import open_in_thread
 from music_assistant.models.music_provider import MusicProvider
-from music_assistant_models.enums import MediaType, ProviderFeature, StreamType
+from music_assistant_models.config_entries import (
+    ConfigEntry,
+    ConfigValueOption,
+    ConfigValueType,
+)
+from music_assistant_models.enums import (
+    ConfigEntryType,
+    MediaType,
+    ProviderFeature,
+    StreamType,
+)
 from music_assistant_models.errors import (
     InvalidDataError,
     LoginFailed,
@@ -90,13 +100,14 @@ from .substitutions import StereoMaster, substitution_entries
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
     from music_assistant.models import ProviderInstanceType
-    from music_assistant_models.config_entries import ConfigEntry, ProviderConfig
+    from music_assistant_models.config_entries import ProviderConfig
     from music_assistant_models.provider import ProviderManifest
 
 CONF_URL = "url"
 CONF_ACCESS_TOKEN = "access_token"  # noqa: S105 - config key
 CONF_USER_ID = "user_id"
 CONF_DEVICE_ID = "device_id"
+CONF_LIBRARIES = "libraries"
 AUTH_METHOD_PASSWORD = "password"  # noqa: S105 - config key
 AUTH_METHOD_QUICK_CONNECT = "quick_connect"
 SUPPORTED_FEATURES = {
@@ -119,6 +130,69 @@ async def setup(
 ) -> ProviderInstanceType:
     """Initialize provider(instance) with given configuration."""
     return SmarterJellyfinProvider(mass, manifest, config, SUPPORTED_FEATURES)
+
+
+def password_device_id(server_id: str, username: str) -> str:
+    """Return a stable opaque Jellyfin device ID for password authentication."""
+    return hashlib.sha256(f"{DOMAIN}+{server_id}+{username}".encode()).hexdigest()
+
+
+def valid_libraries(value: object) -> bool:
+    """Validate a list of Jellyfin library IDs."""
+    return isinstance(value, list) and all(
+        isinstance(item, str) and bool(item.strip()) for item in value
+    )
+
+
+def extract_music_libraries(response: Mapping[str, Any]) -> list[JellyMediaLibrary]:
+    """Return Jellyfin music libraries from a get_media_folders() response."""
+    return [
+        library
+        for library in response.get("Items", [])
+        if library.get(ITEM_KEY_COLLECTION_TYPE) == COLLECTION_TYPE_MUSIC
+        and library.get(ITEM_KEY_ID)
+    ]
+
+
+def library_config_options(
+    libraries: Sequence[JellyMediaLibrary], selected: Sequence[str] = ()
+) -> list[ConfigValueOption]:
+    """Build ConfigValueOption choices for Jellyfin music libraries."""
+    names = Counter(
+        str(library.get(ITEM_KEY_NAME) or library[ITEM_KEY_ID]) for library in libraries
+    )
+    options: list[ConfigValueOption] = []
+    seen_ids: set[str] = set()
+    for library in libraries:
+        lib_id = str(library[ITEM_KEY_ID])
+        if lib_id in seen_ids:
+            continue
+        seen_ids.add(lib_id)
+        name = str(library.get(ITEM_KEY_NAME) or lib_id)
+        title = f"{name} ({lib_id[:8]})" if names[name] > 1 else name
+        options.append(ConfigValueOption(value=lib_id, title=title))
+    for selected_id in selected:
+        if selected_id not in seen_ids:
+            seen_ids.add(selected_id)
+            options.append(ConfigValueOption(value=selected_id, title=selected_id, disabled=True))
+    return options
+
+
+def libraries_entry(
+    options: list[ConfigValueOption], *, value: ConfigValueType = None
+) -> ConfigEntry:
+    """Build the multi-select music library config entry."""
+    return ConfigEntry(
+        key=CONF_LIBRARIES,
+        type=ConfigEntryType.STRING,
+        required=False,
+        multi_value=True,
+        options=options,
+        default_value=[],
+        value=value,
+        validate=valid_libraries,
+        requires_reload=True,
+    )
 
 
 async def initiate_quick_connect(session_config: SessionConfiguration) -> tuple[str, str]:
@@ -171,6 +245,8 @@ async def authenticate_with_quick_connect(
 class SmarterJellyfinProvider(MusicProvider):
     """Provider for a jellyfin music library."""
 
+    _client: Connection | None = None
+    _cached_music_libraries: tuple[JellyMediaLibrary, ...] = ()
     _verify_ssl: bool = True
     _supports_move: bool = False
     _playlist_permission_semaphore: asyncio.Semaphore
@@ -204,7 +280,24 @@ class SmarterJellyfinProvider(MusicProvider):
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return Config entries to setup this provider."""
-        return substitution_entries()
+        options: list[ConfigValueOption] = []
+        if self._client is not None:
+            try:
+                libraries: Sequence[JellyMediaLibrary] = await self._get_all_music_libraries()
+            except (ClientError, TimeoutError) as err:
+                self.logger.warning(
+                    "Unable to fetch Jellyfin music libraries for settings (%s); using cached list",
+                    type(err).__name__,
+                )
+                libraries = self._cached_music_libraries
+            options = library_config_options(libraries, self._selected_library_ids())
+        return (libraries_entry(options), *substitution_entries())
+
+    async def update_config(self, config: ProviderConfig, changed_keys: set[str]) -> None:
+        """Invalidate cached library/search reads when selected libraries change."""
+        if f"values/{CONF_LIBRARIES}" in changed_keys:
+            await self.mass.cache.delete(None, category=0, provider=self.instance_id)
+        await super().update_config(config, changed_keys)
 
     async def handle_async_init(self) -> None:
         """Initialize provider(instance) with given configuration."""
@@ -228,7 +321,7 @@ class SmarterJellyfinProvider(MusicProvider):
 
         device_id = str(
             self.get_setup_value(CONF_DEVICE_ID)
-            or hashlib.sha256(f"{DOMAIN}+{self.mass.server_id}+{username}".encode()).hexdigest()
+            or password_device_id(self.mass.server_id, username)
         )
         self._verify_ssl = bool(self.get_setup_value(CONF_VERIFY_SSL))
         http_session = self.mass.http_session if self._verify_ssl else self.mass.http_session_no_ssl
@@ -249,7 +342,7 @@ class SmarterJellyfinProvider(MusicProvider):
             )
             try:
                 # a saved token can have been revoked on the server since it was issued
-                await self._client.get_media_folders()
+                await self._get_all_music_libraries()
             except (ClientError, TimeoutError) as err:
                 if isinstance(err, ClientResponseError) and err.status in (401, 403):
                     raise LoginFailed(f"Authentication failed: {err}") from err
@@ -261,10 +354,17 @@ class SmarterJellyfinProvider(MusicProvider):
                     username,
                     str(self.get_setup_value(CONF_PASSWORD) or ""),
                 )
+                await self._get_all_music_libraries()
             except (ClientError, TimeoutError) as err:
                 if isinstance(err, ClientResponseError) and err.status in (401, 403):
                     raise LoginFailed(f"Authentication failed: {err}") from err
                 raise ProviderUnavailableError(f"Jellyfin server is unreachable: {err}") from err
+        if selected := self._selected_library_ids():
+            available_ids = {str(lib[ITEM_KEY_ID]) for lib in self._cached_music_libraries}
+            if missing := [lib_id for lib_id in selected if lib_id not in available_ids]:
+                self.logger.warning(
+                    "Configured Jellyfin music library ID(s) not found: %s", ", ".join(missing)
+                )
         info = await self._client._session.get_json("/System/Info/Public", params={})
         version = tuple(int(part) for part in re.findall(r"\d+", info.get("Version", ""))[:2])
         # Jellyfin before 10.11 places a track moved down one position too far
@@ -316,13 +416,22 @@ class SmarterJellyfinProvider(MusicProvider):
         tracks = None
         playlists = None
 
+        library_ids = (
+            await self._search_library_ids()
+            if any(
+                media_type in media_types
+                for media_type in (MediaType.ARTIST, MediaType.ALBUM, MediaType.TRACK)
+            )
+            else None
+        )
+
         async with TaskGroup() as tg:
             if MediaType.ARTIST in media_types:
-                artists = tg.create_task(self._search_artist(search_query, limit))
+                artists = tg.create_task(self._search_artist(search_query, limit, library_ids))
             if MediaType.ALBUM in media_types:
-                albums = tg.create_task(self._search_album(search_query, limit))
+                albums = tg.create_task(self._search_album(search_query, limit, library_ids))
             if MediaType.TRACK in media_types:
-                tracks = tg.create_task(self._search_track(search_query, limit))
+                tracks = tg.create_task(self._search_track(search_query, limit, library_ids))
             if MediaType.PLAYLIST in media_types:
                 playlists = tg.create_task(self._search_playlist(search_query, limit))
 
@@ -635,46 +744,67 @@ class SmarterJellyfinProvider(MusicProvider):
             for track in resp["Items"]
         ]
 
-    async def _search_track(self, search_query: str, limit: int) -> list[Track]:
-        resultset = (
-            await self._client.tracks.search_term(search_query)
-            .limit(limit)
-            .enable_userdata()
-            .fields(*TRACK_FIELDS)
-            .request()
-        )
-        tracks = []
-        for item in resultset["Items"]:
-            tracks.append(parse_track(self.logger, self.instance_id, self._client, item))
-        return tracks
+    async def _search_library_ids(self) -> list[str] | None:
+        """Return selected music library IDs for search scoping, or None when unfiltered."""
+        if not self._selected_library_ids():
+            return None
+        return [str(library[ITEM_KEY_ID]) for library in await self._get_music_libraries()]
 
-    async def _search_album(self, search_query: str, limit: int) -> list[Album]:
+    async def _run_scoped_query(
+        self, builder: Any, library_ids: list[str] | None, limit: int
+    ) -> list[Any]:
+        """Run a Jellyfin query across either all libraries or the selected music libraries."""
+        if library_ids is None:
+            return (await builder.limit(limit).request())["Items"]
+        if not library_ids:
+            return []
+        if len(library_ids) == 1:
+            return (await builder.parent(library_ids[0]).limit(limit).request())["Items"]
+        async with TaskGroup() as group:
+            tasks = [
+                group.create_task(builder.parent(library_id).limit(limit).request())
+                for library_id in library_ids
+            ]
+        items: list[Any] = []
+        seen: set[str] = set()
+        for task in tasks:
+            for item in task.result()["Items"]:
+                item_id = item.get(ITEM_KEY_ID)
+                if item_id is not None and item_id in seen:
+                    continue
+                if item_id is not None:
+                    seen.add(item_id)
+                items.append(item)
+                if len(items) >= limit:
+                    return items
+        return items
+
+    async def _search_track(
+        self, search_query: str, limit: int, library_ids: list[str] | None = None
+    ) -> list[Track]:
+        builder = (
+            self._client.tracks.search_term(search_query).enable_userdata().fields(*TRACK_FIELDS)
+        )
+        items = await self._run_scoped_query(builder, library_ids, limit)
+        return [parse_track(self.logger, self.instance_id, self._client, item) for item in items]
+
+    async def _search_album(
+        self, search_query: str, limit: int, library_ids: list[str] | None = None
+    ) -> list[Album]:
         # an "Artist - Album" style query: search on the album part only
         albumname = search_query.split(" - ", 1)[1] if " - " in search_query else search_query
-        resultset = (
-            await self._client.albums.search_term(albumname)
-            .limit(limit)
-            .enable_userdata()
-            .fields(*ALBUM_FIELDS)
-            .request()
-        )
-        albums = []
-        for item in resultset["Items"]:
-            albums.append(parse_album(self.logger, self.instance_id, self._client, item))
-        return albums
+        builder = self._client.albums.search_term(albumname).enable_userdata().fields(*ALBUM_FIELDS)
+        items = await self._run_scoped_query(builder, library_ids, limit)
+        return [parse_album(self.logger, self.instance_id, self._client, item) for item in items]
 
-    async def _search_artist(self, search_query: str, limit: int) -> list[Artist]:
-        resultset = (
-            await self._client.artists.search_term(search_query)
-            .limit(limit)
-            .enable_userdata()
-            .fields(*ARTIST_FIELDS)
-            .request()
+    async def _search_artist(
+        self, search_query: str, limit: int, library_ids: list[str] | None = None
+    ) -> list[Artist]:
+        builder = (
+            self._client.artists.search_term(search_query).enable_userdata().fields(*ARTIST_FIELDS)
         )
-        artists = []
-        for item in resultset["Items"]:
-            artists.append(parse_artist(self.logger, self.instance_id, self._client, item))
-        return artists
+        items = await self._run_scoped_query(builder, library_ids, limit)
+        return [parse_artist(self.logger, self.instance_id, self._client, item) for item in items]
 
     async def _search_playlist(self, search_query: str, limit: int) -> list[Playlist]:
         resultset = (
@@ -685,15 +815,36 @@ class SmarterJellyfinProvider(MusicProvider):
         )
         return await self._enrich_playlists(resultset["Items"])
 
-    async def _get_music_libraries(self) -> list[JellyMediaLibrary]:
-        """Return all supported libraries a user has access to."""
+    def _selected_library_ids(self) -> tuple[str, ...]:
+        """Return deduplicated configured Jellyfin music library IDs, or empty for all."""
+        raw = self.config.get_value(CONF_LIBRARIES)
+        if not isinstance(raw, list):
+            return ()
+        return tuple(
+            dict.fromkeys(item.strip() for item in raw if isinstance(item, str) and item.strip())
+        )
+
+    async def _get_all_music_libraries(self) -> list[JellyMediaLibrary]:
+        """Return all Jellyfin music libraries the connected user can access."""
         response = await self._client.get_media_folders()
-        libraries = response["Items"]
-        result = []
-        for library in libraries:
-            if library.get(ITEM_KEY_COLLECTION_TYPE) == COLLECTION_TYPE_MUSIC:
-                result.append(library)
-        return result
+        libraries = extract_music_libraries(response)
+        self._cached_music_libraries = tuple(libraries)
+        return libraries
+
+    async def _get_music_libraries(self) -> list[JellyMediaLibrary]:
+        """Return the selected Jellyfin music libraries, or all music libraries if none selected."""
+        libraries = await self._get_all_music_libraries()
+        selected = self._selected_library_ids()
+        if not selected:
+            return libraries
+        selected_set = set(selected)
+        matched = [library for library in libraries if str(library[ITEM_KEY_ID]) in selected_set]
+        matched_ids = {str(library[ITEM_KEY_ID]) for library in matched}
+        if missing := [lib_id for lib_id in selected if lib_id not in matched_ids]:
+            self.logger.warning(
+                "Configured Jellyfin music library ID(s) not found: %s", ", ".join(missing)
+            )
+        return matched
 
     async def _get_playlists(self) -> list[JellyMediaLibrary]:
         """Return all supported libraries a user has access to."""
