@@ -326,12 +326,17 @@ class StereoMaster:
                 fmt.channels,
             ) != ref:
                 raise ValueError("Stereo parts must share the same audio format")
+        # MA's get_parts_from_position skips parts <= 2s even at seek 0; omit part durations then.
+        part_durations = all(dur > 2.0 for _, _, dur, *_ in probed)
         return StreamDetails(
             provider=instance,
             item_id=item_id,
             audio_format=first_fmt,
             stream_type=StreamType.LOCAL_FILE,
-            path=[MultiPartPath(path=str(file), duration=dur) for file, _, dur, *_ in probed],
+            path=[
+                MultiPartPath(path=str(file), duration=dur if part_durations else None)
+                for file, _, dur, *_ in probed
+            ],
             size=sum(size for _, _, _, size, *_ in probed),
             data={"parts": [(size, mtime) for _, _, _, size, mtime, *_ in probed]},
             loudness=combine_loudness([(loud, dur) for _, _, dur, _, _, loud, _ in probed]),

@@ -608,9 +608,9 @@ async def verify(storage, stack):
         # Verify Step 2 (normalized stem), Step 3 (leading track number & range), and list map.
         suite_dir = target / "Suite"
         suite_dir.mkdir()
-        pcm_a = b"\x01\x02\x03\x04" * 22050
-        pcm_b = b"\x05\x06\x07\x08" * 22050
-        pcm_c = b"\x09\x0a\x0b\x0c" * 22050
+        pcm_a = b"\x01\x02\x03\x04" * (44100 * 3)
+        pcm_b = b"\x05\x06\x07\x08" * (44100 * 3)
+        pcm_c = b"\x09\x0a\x0b\x0c" * (44100 * 3)
         part_files: list[Path] = []
         for fname, frames in (
             ("01 - Alpha (Remixed + Remastered).wav", pcm_a),
@@ -653,7 +653,8 @@ async def verify(storage, stack):
             str(part_files[1]),
             str(part_files[2]),
         ]
-        assert round(range_sd.duration, 3) == 1.5 and range_sd.loudness is None
+        assert round(range_sd.duration, 3) == 9.0 and range_sd.loudness is None
+        assert [p.duration for p in range_sd.path] == [3.0, 3.0, 3.0]
         # Loudness measurement reuse and part-edit invalidation on multi-part tracks.
         await aa.set_audio_analysis(
             "track_range",
@@ -752,11 +753,40 @@ async def verify(storage, stack):
                 [
                     chunk
                     async for chunk in streams_audio.get_media_stream(
-                        flac_range_sd, pcm_fmt, seek_position=1
+                        flac_range_sd, pcm_fmt, seek_position=3
                     )
                 ]
             )
-            assert seek_pcm == pcm_c
+            assert seek_pcm == pcm_b + pcm_c
+            # Also verify short parts (<= 2s) omit part durations so MA does not skip part 0.
+            short_a = b"\x01\x02\x03\x04" * 22050
+            short_b = b"\x05\x06\x07\x08" * 22050
+            short_dir = target / "Short"
+            short_dir.mkdir()
+            for fname, frames in (("01 - Intro.wav", short_a), ("02 - Theme.wav", short_b)):
+                wp = short_dir / fname
+                with wave.open(str(wp), "wb") as w:
+                    w.setparams((2, 2, 44100, 0, "NONE", ""))
+                    w.writeframes(frames)
+                fp = wp.with_suffix(".flac")
+                proc = await asyncio.create_subprocess_exec(
+                    ffmpeg, "-loglevel", "error", "-i", str(wp), "-c:a", "flac", str(fp)
+                )
+                assert await proc.wait() == 0
+                wp.unlink()
+            short_sd = strict_stereo.resolve(
+                {**range_track, "Id": "track_short", "Path": "/Atmos/Short/01-02 - Suite.m4a"},
+                provider.instance_id,
+                provider.logger,
+            )
+            assert isinstance(short_sd.path, list) and [p.duration for p in short_sd.path] == [
+                None,
+                None,
+            ]
+            short_pcm = b"".join(
+                [chunk async for chunk in streams_audio.get_media_stream(short_sd, pcm_fmt)]
+            )
+            assert short_pcm == short_a + short_b
             for fp in flac_parts:
                 fp.unlink()
         client._session.get_json = AsyncMock(return_value=track)
