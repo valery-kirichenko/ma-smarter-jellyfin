@@ -1,0 +1,32 @@
+name: Verify Smarter Jellyfin
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  provider:
+    name: Community provider validation
+    uses: music-assistant/community-catalog/.github/workflows/check-provider.yml@f2c5bb3a0b3a15d3e7bf6e809c071831e2e88d82
+    with:
+      folder: smarter_jellyfin
+      channel: nightly
+
+  playback:
+    name: DEV SERVER discovery and playback
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run offline tests in Music Assistant
+        run: |
+          docker run --rm --network none --env PYTHONDEVMODE=1 \
+            --volume "$GITHUB_WORKSPACE:/repo:ro" --entrypoint python \
+            ghcr.io/music-assistant/server:nightly -IB /repo/tests/verify_provider.py

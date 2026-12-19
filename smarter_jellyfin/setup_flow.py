@@ -25,7 +25,6 @@ from . import (
     CONF_USER_ID,
     authenticate_with_quick_connect,
     initiate_quick_connect,
-    load_strings,
 )
 from .const import USER_APP_NAME
 
@@ -49,7 +48,6 @@ _QUICK_CONNECT_TIMEOUT = 600
 
 async def run_setup(session: SetupSession) -> None:
     """Run the setup flow: collect the connection details and create the provider."""
-    await load_strings(session.mass)
     method = (
         await session.form(
             [

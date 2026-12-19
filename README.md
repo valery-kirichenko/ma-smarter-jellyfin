@@ -2,20 +2,28 @@
 
 Play the stereo master of an Atmos track in Music Assistant while keeping one Jellyfin library entry, its playlists and its track favorites. Smarter Jellyfin looks up the matching file when it prepares playback.
 
-This Home Assistant app runs a complete Music Assistant server with an additional music source. It uses its own settings and database. Back up your existing app and stop it before starting Smarter Jellyfin, since both use the same ports.
+Smarter Jellyfin is a standalone Music Assistant community provider. The official **Music Assistant DEV SERVER** loads it directly from GitHub. No community catalog submission or file copying is needed.
 
-## Install in Home Assistant
+## Install
 
-[![Add the Smarter Jellyfin repository to Home Assistant](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fvalery-kirichenko%2Fma-smarter-jellyfin)
+1. Install **Music Assistant DEV SERVER** from the [official Music Assistant app repository](https://github.com/music-assistant/home-assistant-addon). If you are switching from another Music Assistant app, back it up and stop it before starting DEV SERVER on the same host. The apps use the same ports and have separate settings and databases.
+2. Open **Music Assistant DEV SERVER → Configuration**. Set **Provider repository** (`provider_repo`) to `valery-kirichenko/ma-smarter-jellyfin`. Leave the server and frontend repository fields empty to use the bundled nightly build.
+3. Save, then start or restart DEV SERVER. Open Music Assistant and complete the initial setup if prompted.
 
-1. [Open the repository dialog](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fvalery-kirichenko%2Fma-smarter-jellyfin) and select **Add**. Alternatively, open **Settings → Apps → Install app → ⋮ → Repositories** and paste `https://github.com/valery-kirichenko/ma-smarter-jellyfin`.
-2. Search the app store for **Smarter Jellyfin** and choose **Install**. The first build can take several minutes. Supported hosts are amd64 and aarch64.
-3. Stop any running Music Assistant server on the same host. Start **Smarter Jellyfin**, open its web UI and complete setup. The app starts manually by default. Enable startup at boot for only one server.
+In the app's YAML configuration, the relevant fields look like this.
+
+```yaml
+server_repo: ""
+frontend_repo: ""
+provider_repo: valery-kirichenko/ma-smarter-jellyfin
+```
+
+DEV SERVER runs development builds. A provider fetched from GitHub runs with Music Assistant's access to your system. Use a repository and revision you trust.
 
 ## Configuration
 
 1. In Home Assistant, open **Settings → System → Storage**. If your stereo files are on a NAS, add an SMB or NFS share with usage **Media**. Use a read-only account where possible. A share named `stereo` appears at `/media/stereo`.
-2. In Smarter Jellyfin, open **Settings → Music → Add a music source**. Select **Smarter Jellyfin** and sign in with your existing Jellyfin account. Configure this source once for the library. Enabling another Jellyfin or Local Files source for the same music can create competing playback choices.
+2. In Music Assistant, open **Settings → Music → Add a music source → Smarter Jellyfin**. Use your existing Jellyfin account. Keep one active source for this library to avoid competing playback choices from the built-in Jellyfin provider or Local Files.
 3. Open **Settings → Music → Smarter Jellyfin → Playback substitutions**. Set both folders, turn on **Use stereo substitutes**, and save.
 
 | Setting | What to enter |
@@ -50,15 +58,13 @@ Start playback from a fresh queue and check the app log for `Using stereo master
 
 ## Updates
 
-When a new Smarter Jellyfin version is available, open **Settings → Apps → Smarter Jellyfin → Update**. If needed, use **Check for updates** in the app store. Keep the same repository and app installed to preserve settings. Back up the app before upgrading. The app builds on the Home Assistant host during installation and updates.
+Restart DEV SERVER to fetch the latest provider from the default branch. The startup log shows `Provider repository fetched` and the commit ID. Updating the DEV SERVER app updates its bundled Music Assistant build separately.
 
-To switch back to another Music Assistant installation, stop Smarter Jellyfin first. Changes to Jellyfin favorites and playlists remain on the server.
+To stay on a known revision, append `@<commit>` to the repository value, replacing `<commit>` with the full Git commit ID. Save and restart. See the [provider repository options](https://github.com/music-assistant/home-assistant-addon/tree/main/music_assistant_dev#provider-repository-configuration).
 
-### For the repository owner
+## Verification
 
-Use [Update Music Assistant](https://github.com/valery-kirichenko/ma-smarter-jellyfin/actions/workflows/update.yml) → **Run workflow** on the default branch. Leave the input at `latest` to select the newest stable Music Assistant server, or enter a stable version such as `2.11.1`. Use `revision` to release provider changes on the same server version.
-
-The workflow builds the candidate on Linux amd64 and runs offline provider checks before committing a new Home Assistant app version. A failed build leaves the published version unchanged. The workflow runs on demand. A new upstream release by itself does not change the app. A provider API or dependency change may need a compatibility fix.
+[GitHub Actions](https://github.com/valery-kirichenko/ma-smarter-jellyfin/actions/workflows/ci.yml) validates the provider against the nightly server and runs offline discovery, setup, playback and favorite checks using simulated Jellyfin data. These checks do not submit the provider to the catalog.
 
 ## Project
 

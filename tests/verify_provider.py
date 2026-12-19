@@ -1,8 +1,10 @@
-"""Offline checks for Smarter Jellyfin. Run in the Music Assistant image after installation."""
+"""Exercise DEV SERVER discovery and playback using a local library fixture."""
 
 import asyncio
 import json
+import logging
 import os
+import shutil
 import tempfile
 import wave
 from dataclasses import replace
@@ -10,31 +12,55 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+from music_assistant.controllers.community_catalog.loader import ProviderLoader
 from music_assistant.controllers.translations import TranslationController
 from music_assistant.helpers.provider_manifest import read_manifest_file
-from music_assistant.providers import smarter_jellyfin as source
-from music_assistant.providers.smarter_jellyfin import setup_flow
-from music_assistant.providers.smarter_jellyfin.substitutions import (
-    StereoMaster,
-    relative_name,
-    valid_target,
-)
+from music_assistant.helpers.util import load_provider_module
+from music_assistant.mass import MusicAssistant
+from music_assistant.providers import jellyfin
 from music_assistant_models.config_entries import ProviderConfig
-from music_assistant_models.enums import MediaType, StreamType
+from music_assistant_models.enums import MediaType, ProviderTier, StreamType
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.translations import TRANSLATION_RESOLVER
 
 
 async def check():
-    folder = Path(source.__file__).parent
-    manifest, warnings = await read_manifest_file(folder / "manifest.json")
-    assert not warnings and manifest.domain == folder.name == source.DOMAIN == "smarter_jellyfin"
-    assert not manifest.self_service
+    repo = Path(__file__).resolve().parents[1]
+    folder = repo / "smarter_jellyfin"
+    _, warnings = await read_manifest_file(folder / "manifest.json")
+    assert not warnings, warnings
     mass = SimpleNamespace(
         cache=SimpleNamespace(delete=AsyncMock()),
         config=SimpleNamespace(get_raw_core_config_value=lambda domain, key, default: default),
     )
     mass.translations = TranslationController(mass)
+    with tempfile.TemporaryDirectory() as storage:
+        server = MusicAssistant(storage, storage, dev_providers_paths=[str(repo)])
+        server.translations = mass.translations
+        stock = await server.register_provider_manifest(
+            str(Path(jellyfin.__file__).parent), ProviderTier.CORE
+        )
+        store = SimpleNamespace(state=SimpleNamespace(installed={}))
+        loader = ProviderLoader(server, logging.getLogger(__name__), store, MagicMock(), {})
+        assert list(await loader.dev_providers()) == [str(folder)]
+        await loader.register(folder)
+        manifest = server.get_provider_manifest(folder.name)
+        assert manifest.tier == ProviderTier.COMMUNITY
+        assert manifest.has_setup_flow and not manifest.self_service
+        source = await load_provider_module(manifest)
+        assert Path(source.__file__).resolve().parent == folder
+        assert manifest.domain == source.DOMAIN == "smarter_jellyfin"
+        assert server.get_provider_manifest("jellyfin") is stock
+        assert source.parse_track is not jellyfin.parse_track
+    print("DEV SERVER discovered Smarter Jellyfin alongside the built-in Jellyfin provider.")
+
+    from music_assistant.providers.smarter_jellyfin import setup_flow
+    from music_assistant.providers.smarter_jellyfin.substitutions import (
+        StereoMaster,
+        relative_name,
+        valid_target,
+    )
+
     session = SimpleNamespace(
         mass=mass,
         context=SimpleNamespace(setup_data={}),
@@ -144,6 +170,21 @@ async def check():
         with os.fdopen(await provider.open_local_file(result.path), "rb") as handle:
             handle.seek(8)
             assert handle.read(4) == b"WAVE"
+        if ffmpeg := shutil.which("ffmpeg"):
+            wav = base / "fixture.wav"
+            file.rename(wav)
+            for codec, suffix in (("flac", ".flac"), ("aac", ".m4a"), ("alac", ".m4a")):
+                encoded = file.with_suffix(suffix)
+                process = await asyncio.create_subprocess_exec(
+                    ffmpeg, "-loglevel", "error", "-i", str(wav), "-c:a", codec, str(encoded)
+                )
+                assert await process.wait() == 0
+                match = await stream()
+                assert match.path == str(encoded) and match.item_id == item.item_id
+                assert match.audio_format.channels == 2 and match.audio_format.sample_rate == 44100
+                encoded.unlink()
+            wav.rename(file)
+            print("FLAC, AAC and ALAC substitutions passed.")
         for changes in (
             {"Path": "/Other/Album/01 - Title.m4a"},
             {"PlayAccess": "None"},

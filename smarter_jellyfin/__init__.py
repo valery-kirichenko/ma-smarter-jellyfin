@@ -11,7 +11,6 @@ from asyncio import TaskGroup
 from collections import Counter
 from collections.abc import AsyncGenerator, Sequence
 from itertools import batched
-from pathlib import Path
 from typing import TYPE_CHECKING, cast
 from urllib.parse import urlsplit
 
@@ -113,16 +112,10 @@ SUPPORTED_FEATURES = {
 }
 
 
-async def load_strings(mass: MusicAssistant) -> None:
-    """Register strings for this additional provider without changing core translations."""
-    await mass.translations.load_provider_strings(DOMAIN, str(Path(__file__).parent))
-
-
 async def setup(
     mass: MusicAssistant, manifest: ProviderManifest, config: ProviderConfig
 ) -> ProviderInstanceType:
     """Initialize provider(instance) with given configuration."""
-    await load_strings(mass)
     return SmarterJellyfinProvider(mass, manifest, config, SUPPORTED_FEATURES)
 
 
