@@ -6,9 +6,9 @@ Instructions for AI coding agents working on **Smarter Jellyfin** (`valery-kiric
 
 Smarter Jellyfin is a standalone Music Assistant community provider (`domain: smarter_jellyfin`) derived from Music Assistant's built-in Jellyfin provider. It substitutes local two-channel stereo masters at playback time for Jellyfin Dolby Atmos (E-AC-3) tracks while preserving the original Jellyfin track IDs, library entries, favorites, and playlists.
 
-- Target runtime: official **Music Assistant DEV SERVER** loading this repository from branch `master`.
+- Target runtime: Music Assistant Community Catalog (Marketplace) releases and official **Music Assistant DEV SERVER** loading from branch `master`.
 - Keep all changes self-contained inside this provider. Do not require Music Assistant core patches, custom server builds, or replacing the built-in `jellyfin` provider.
-- Do not submit this repository to the Music Assistant community catalog unless explicitly requested.
+- Community Catalog releases are published via SemVer GitHub Releases (`vMAJOR.MINOR.PATCH`).
 
 ## Repository Layout
 
@@ -70,4 +70,4 @@ Smarter Jellyfin is a standalone Music Assistant community provider (`domain: sm
 ## Privacy & Public Hygiene
 
 - This is a public repository. Never include personal NAS/host paths, credentials, access tokens, or personal album/track names in code, tests, logs, README, or commit messages. Use generic placeholders (`Artist/Album/01 - Title.m4a`, `Alpha`/`Beta`/`Gamma`, `/music/atmos`, `/media/stereo`).
-- Keep `README.md` focused strictly on the current standalone DEV SERVER workflow.
+- Keep `README.md` focused on the current standalone installation workflows (Music Assistant Marketplace / Community Catalog and DEV SERVER).

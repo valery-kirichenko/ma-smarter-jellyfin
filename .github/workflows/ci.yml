@@ -11,11 +11,15 @@ permissions:
 
 jobs:
   provider:
-    name: Community provider validation
-    uses: music-assistant/community-catalog/.github/workflows/check-provider.yml@f2c5bb3a0b3a15d3e7bf6e809c071831e2e88d82
+    name: Community provider validation (${{ matrix.channel }})
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [nightly, beta, "2.11"]
+    uses: music-assistant/community-catalog/.github/workflows/check-provider.yml@76cb6bf5360e2fef8ca27ec1fa85ba853dd7b7ba
     with:
       folder: smarter_jellyfin
-      channel: nightly
+      channel: ${{ matrix.channel }}
 
   playback:
     name: DEV SERVER discovery and playback

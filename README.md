@@ -2,9 +2,19 @@
 
 Play the stereo master of an Atmos track in Music Assistant while keeping one Jellyfin library entry, its playlists and its track favorites. Smarter Jellyfin looks up the matching file when it prepares playback.
 
-Smarter Jellyfin is a standalone Music Assistant community provider. The official **Music Assistant DEV SERVER** loads it directly from GitHub. No community catalog submission or file copying is needed.
+Smarter Jellyfin is a standalone Music Assistant community provider. You can install it from the **Music Assistant Marketplace** (Community Catalog) or load it directly from GitHub in **Music Assistant DEV SERVER**.
 
 ## Install
+
+### Music Assistant Marketplace (Community Catalog)
+
+1. Open Music Assistant as an administrator and go to **Settings → Marketplace**.
+2. Enable the **Community Catalog** if it is not already enabled.
+3. Find **Smarter Jellyfin** and click **Install**.
+
+### Music Assistant DEV SERVER (GitHub)
+
+To test unreleased commits directly from GitHub:
 
 1. Install **Music Assistant DEV SERVER** from the [official Music Assistant app repository](https://github.com/music-assistant/home-assistant-addon). If you are switching from another Music Assistant app, back it up and stop it before starting DEV SERVER on the same host. The apps use the same ports and have separate settings and databases.
 2. Open **Music Assistant DEV SERVER → Configuration**. Set **Provider repository** (`provider_repo`) to `valery-kirichenko/ma-smarter-jellyfin`. Leave the server and frontend repository fields empty to use the bundled nightly build.
@@ -71,13 +81,12 @@ Start playback from a fresh queue and check the app log for `Using stereo master
 
 ## Updates
 
-Restart DEV SERVER to fetch the latest provider from the default branch. The startup log shows `Provider repository fetched` and the commit ID. Updating the DEV SERVER app updates its bundled Music Assistant build separately.
-
-To stay on a known revision, append `@<commit>` to the repository value, replacing `<commit>` with the full Git commit ID. Save and restart. See the [provider repository options](https://github.com/music-assistant/home-assistant-addon/tree/main/music_assistant_dev#provider-repository-configuration).
+- **Marketplace:** When a new GitHub Release is published, the Community Catalog validates it and makes it available in **Settings → Marketplace**.
+- **DEV SERVER:** Restart DEV SERVER to fetch the latest provider from the default branch. The startup log shows `Provider repository fetched` and the commit ID. Updating the DEV SERVER app updates its bundled Music Assistant build separately. To stay on a known revision, append `@<commit>` to `provider_repo`, replacing `<commit>` with the full Git commit ID. See the [provider repository options](https://github.com/music-assistant/home-assistant-addon/tree/main/music_assistant_dev#provider-repository-configuration).
 
 ## Verification
 
-[GitHub Actions](https://github.com/valery-kirichenko/ma-smarter-jellyfin/actions/workflows/ci.yml) validates the provider against the nightly server and runs offline discovery, setup, playback and favorite checks using simulated Jellyfin data. These checks do not submit the provider to the catalog.
+[GitHub Actions](https://github.com/valery-kirichenko/ma-smarter-jellyfin/actions/workflows/ci.yml) runs the Music Assistant Community Catalog validation workflow against the active server channels (`nightly`, `beta`, `2.11`) and runs offline discovery, setup, playback, and favorite checks using simulated Jellyfin data.
 
 ## Project
 
